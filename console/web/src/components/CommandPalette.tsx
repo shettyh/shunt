@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Blocks,
   Code2,
   ExternalLink,
@@ -18,7 +19,15 @@ import {
 import { Cluster } from '../lib/api';
 import { useTheme } from './ui';
 
-export type NavSection = 'overview' | 'ai' | 'mcp' | 'routes' | 'fleet' | 'releases' | 'security';
+export type NavSection =
+  | 'overview'
+  | 'ai'
+  | 'mcp'
+  | 'routes'
+  | 'traces'
+  | 'fleet'
+  | 'releases'
+  | 'security';
 
 export interface CommandAction {
   id: string;
@@ -50,22 +59,29 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState('');
   const [idx, setIdx] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const theme = useTheme();
+  const hasCluster = clusters.length > 0;
 
   const actions = useMemo<CommandAction[]>(() => {
     const base: CommandAction[] = [
       { id: 'nav-overview', group: 'Navigate', label: 'Overview', hint: 'Quickstart & live pulse', icon: <Home size={14} />, run: () => onNavigate('overview') },
       { id: 'nav-ai', group: 'Navigate', label: 'AI Gateway', hint: 'Providers, models, virtual keys, guardrails', icon: <Sparkles size={14} />, run: () => onNavigate('ai') },
-      { id: 'nav-mcp', group: 'Navigate', label: 'MCP Gateway', hint: 'MCP servers, agents & kill-switch', icon: <Blocks size={14} />, run: () => onNavigate('mcp') },
+      { id: 'nav-mcp', group: 'Navigate', label: 'MCP Gateway', hint: 'MCP servers, catalog, ACL matrix, approvals & kill-switch', icon: <Blocks size={14} />, run: () => onNavigate('mcp') },
       { id: 'nav-routes', group: 'Navigate', label: 'HTTP Routes & Upstreams', hint: 'API routes, pools & shunt.toml', icon: <GitBranch size={14} />, run: () => onNavigate('routes') },
+      { id: 'nav-traces', group: 'Navigate', label: 'Traces & Observability', hint: 'Trace search, SSE tail, waterfall & session correlation', icon: <Activity size={14} />, run: () => onNavigate('traces') },
       { id: 'nav-fleet', group: 'Navigate', label: 'Fleet & Nodes', hint: 'Connected shunt nodes & tokens', icon: <Server size={14} />, run: () => onNavigate('fleet') },
       { id: 'nav-releases', group: 'Navigate', label: 'Releases & Rollback', hint: 'Signed revisions & canary rings', icon: <History size={14} />, run: () => onNavigate('releases') },
       { id: 'nav-security', group: 'Navigate', label: 'Security & Audit', hint: 'Secrets vault, RBAC, SSO & audit chain', icon: <Shield size={14} />, run: () => onNavigate('security') },
-      { id: 'act-api', group: 'Quick Actions', label: 'Use Gateway (API & SDK Snippets)', hint: 'Python, TypeScript, Claude Code, cURL, MCP', icon: <Code2 size={14} />, run: onOpenApi },
-      { id: 'act-publish', group: 'Quick Actions', label: 'Publish Signed Release', hint: 'Validate and roll out draft', icon: <Rocket size={14} />, run: onOpenPublish },
-      { id: 'act-connect', group: 'Quick Actions', label: 'Connect a Shunt Node', hint: 'Mint bootstrap token & CLI snippet', icon: <Terminal size={14} />, run: onQuickConnectNode },
+      ...(hasCluster
+        ? [
+            { id: 'act-api', group: 'Quick Actions', label: 'Use Gateway (API & SDK Snippets)', hint: 'Python, TypeScript, Claude Code, cURL, MCP', icon: <Code2 size={14} />, run: onOpenApi },
+            { id: 'act-publish', group: 'Quick Actions', label: 'Publish Signed Release', hint: 'Validate and roll out draft', icon: <Rocket size={14} />, run: onOpenPublish },
+            { id: 'act-connect', group: 'Quick Actions', label: 'Connect a Shunt Node', hint: 'Mint bootstrap token & CLI snippet', icon: <Terminal size={14} />, run: onQuickConnectNode },
+          ]
+        : []),
       { id: 'act-theme', group: 'Preferences', label: `Switch Theme (${theme.pref})`, hint: 'Light / Dark / System', icon: theme.resolved === 'dark' ? <Sun size={14} /> : <Moon size={14} />, run: () => theme.cycle() },
-      { id: 'act-openapi', group: 'Developer', label: 'OpenAPI 3.1 Spec', hint: '/api/v1/openapi.json', icon: <ExternalLink size={14} />, run: () => window.open('/api/v1/openapi.json', '_blank') },
+      { id: 'act-openapi', group: 'Developer', label: 'OpenAPI 3.1 Spec', hint: '/api/v1/openapi.json', icon: <ExternalLink size={14} />, run: () => window.open('/api/v1/openapi.json', '_blank', 'noopener,noreferrer') },
     ];
     for (const c of clusters) {
       base.push({
@@ -78,7 +94,7 @@ export function CommandPalette({
       });
     }
     return base;
-  }, [clusters, onNavigate, onSelectCluster, onQuickConnectNode, onOpenApi, onOpenPublish, theme]);
+  }, [clusters, hasCluster, onNavigate, onSelectCluster, onQuickConnectNode, onOpenApi, onOpenPublish, theme]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -102,13 +118,18 @@ export function CommandPalette({
 
   useEffect(() => {
     if (!open) return;
+    itemRefs.current[idx]?.scrollIntoView({ block: 'nearest' });
+  }, [open, idx]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setIdx((i) => Math.min(filtered.length - 1, i + 1));
+        setIdx((i) => Math.min(Math.max(0, filtered.length - 1), i + 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setIdx((i) => Math.max(0, i - 1));
@@ -133,6 +154,9 @@ export function CommandPalette({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
         className="w-full max-w-lg shadow-2xl overflow-hidden"
         style={{ background: 'var(--sheet)', border: '1px solid var(--border)', borderRadius: 14 }}
       >
@@ -161,6 +185,9 @@ export function CommandPalette({
             filtered.map((item, i) => (
               <button
                 key={item.id}
+                ref={(el) => {
+                  itemRefs.current[i] = el;
+                }}
                 type="button"
                 onMouseEnter={() => setIdx(i)}
                 onClick={() => {

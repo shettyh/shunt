@@ -1,295 +1,114 @@
-export type Role =
-  | 'super_admin'
-  | 'cluster_operator'
-  | 'org_admin'
-  | 'team_lead'
-  | 'developer'
-  | 'auditor';
+import type {
+  AdminAuditEntry,
+  AiBudgetMutationResult,
+  AiBudgetRecord,
+  AiCacheConfig,
+  AiGuardrailsConfig,
+  AiModelAliasDto,
+  AiModelRouterConfig,
+  AiModelsListResponse,
+  AiPricingMutationResult,
+  AiProviderDto,
+  AiStudioPluginResponse,
+  AiUsageEventRecord,
+  AiVirtualKey,
+  ApiTokenMeta,
+  AuditChainVerification,
+  BootstrapTokenMeta,
+  BulkUpsertPricingInput,
+  BulkUpsertPricingResponse,
+  Cluster,
+  ConnectCommandMode,
+  ControlEvent,
+  ConvergenceStatus,
+  CreatedApiToken,
+  CreatedBootstrapToken,
+  CreatedVirtualKey,
+  CreateVirtualKeyInput,
+  CreateMcpKillSwitchInput,
+  DiagnosticItem,
+  FinopsBreakdownRow,
+  FinopsQueryParams,
+  FinopsSummary,
+  FinopsTimeseriesBucket,
+  GuardrailTestRequest,
+  GuardrailTestResponse,
+  ImportPricingInput,
+  ImportPricingResult,
+  ImportTomlInput,
+  ImportTomlResult,
+  InitialBootstrapResult,
+  McpAgentAcl,
+  McpAgentMutationResult,
+  McpApprovalDecisionInput,
+  McpApprovalDecisionResult,
+  McpApprovalRecord,
+  McpCatalogEntry,
+  McpIncidentRecord,
+  McpKillSwitchMutationResult,
+  McpKillSwitchRecord,
+  McpPolicyTestRequest,
+  McpPolicyTestResponse,
+  McpRiskLevel,
+  McpServerDto,
+  MeResponse,
+  MetricsQueryParams,
+  MetricsSummaryDto,
+  MetricsTimeseriesResponse,
+  ModelEntryConfig,
+  ModelPricing,
+  NamespaceStateResponse,
+  NamespaceStateSummary,
+  NodeRecord,
+  OidcProviderRecord,
+  Organization,
+  PlaygroundRunRequest,
+  PlaygroundRunResponse,
+  PluginDescriptorDto,
+  PluginPack,
+  PricingCatalogResponse,
+  RecordMcpIncidentInput,
+  ResolveMcpIncidentInput,
+  RevisionDiffResult,
+  RevokeVirtualKeyResult,
+  Role,
+  RoleBinding,
+  RotateVirtualKeyInput,
+  RotateVirtualKeyResult,
+  SecretDeliveryMode,
+  SecretMeta,
+  SecretScopeType,
+  SecurityAuditPage,
+  SecurityAuditQueryParams,
+  SimulateClusterInput,
+  SimulateOutputDto,
+  StudioTargetQuery,
+  SystemStatus,
+  Team,
+  TopologyResource,
+  TopologyResourceKind,
+  TopologyRevision,
+  TraceCorrelationResponse,
+  TraceSearchPage,
+  TraceSearchParams,
+  TraceStreamParams,
+  TypedResourceEndpoint,
+  UpdateClusterInput,
+  UpdateVirtualKeyInput,
+  UpdateVirtualKeyResponse,
+  UpsertAiBudgetInput,
+  UpsertAiProviderInput,
+  UpsertMcpAgentInput,
+  UpsertMcpServerInput,
+  UpsertTeamInput,
+  UserSummary,
+  UserWithRoles,
+  ValidateDraftResult,
+  X509CertMetadata,
+} from './types';
+import { stripNullsFromValue } from './hookMask';
 
-export interface PublicOidcProvider {
-  slug: string;
-  display_name: string;
-  org_slug: string;
-}
-
-export interface SystemStatus {
-  initialized: boolean;
-  version: string;
-  db_kind: string;
-  public_key_b64: string;
-  ephemeral_dev_key: boolean;
-  oidc_providers: PublicOidcProvider[];
-}
-
-export interface UserSummary {
-  id: string;
-  email: string;
-  display_name: string;
-  auth_provider: string;
-  active: boolean;
-  created_at: string;
-}
-
-export interface RoleBinding {
-  id: string;
-  user_id: string;
-  org_id?: string | null;
-  cluster_id?: string | null;
-  role: Role;
-  created_at: string;
-}
-
-export interface MeResponse {
-  actor_type: string;
-  actor_id: string;
-  user?: UserSummary;
-  bindings: RoleBinding[];
-  roles_catalog: { role: Role; description: string }[];
-}
-
-export interface Organization {
-  id: string;
-  slug: string;
-  name: string;
-  etag: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface Cluster {
-  id: string;
-  org_id: string;
-  slug: string;
-  name: string;
-  description: string;
-  environment: string;
-  ring_assignments: Record<string, number>;
-  etag: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export type NodeStatus = 'synced' | 'converging' | 'drifted' | 'lagging' | 'offline';
-
-export interface NodeRecord {
-  id: string;
-  cluster_id: string;
-  name: string;
-  shunt_version: string;
-  labels: Record<string, string>;
-  active_revision: number;
-  target_revision?: number | null;
-  active_digest: string;
-  last_reload_error?: string | null;
-  synced_seqs: Record<string, number>;
-  status: NodeStatus;
-  runtime_status: Record<string, unknown>;
-  last_heartbeat_at: string;
-  created_at: string;
-}
-
-export interface BootstrapTokenMeta {
-  id: string;
-  cluster_id: string;
-  name: string;
-  prefix: string;
-  default_labels: Record<string, string>;
-  max_uses?: number | null;
-  uses_count: number;
-  expires_at?: string | null;
-  revoked_at?: string | null;
-  created_by: string;
-  created_at: string;
-}
-
-export interface CreatedBootstrapToken {
-  token: BootstrapTokenMeta;
-  plaintext_token: string;
-}
-
-export interface InitialBootstrapResult {
-  user: UserSummary;
-  organization: Organization;
-  cluster: Cluster;
-  initial_revision?: TopologyRevision | null;
-  bootstrap_token: CreatedBootstrapToken;
-  session_token: string;
-}
-
-export type TopologyResourceKind =
-  | 'server'
-  | 'admin'
-  | 'state'
-  | 'telemetry'
-  | 'global_plugin'
-  | 'upstream'
-  | 'route_group'
-  | 'route';
-
-export interface TopologyResource {
-  id: string;
-  cluster_id: string;
-  kind: TopologyResourceKind;
-  slug: string;
-  sort_order: number;
-  version: number;
-  etag: string;
-  spec: unknown;
-  draft_state: string;
-  updated_by: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface DiagnosticItem {
-  severity: 'error' | 'warning' | 'info' | string;
-  rule: string;
-  subject?: string | null;
-  message: string;
-}
-
-export interface ValidateDraftResult {
-  valid: boolean;
-  errors: number;
-  warnings: number;
-  infos: number;
-  digest: string;
-  compiled_toml: string;
-  diagnostics: DiagnosticItem[];
-  route_count: number;
-  upstream_count: number;
-}
-
-export interface TopologyRevision {
-  id: string;
-  cluster_id: string;
-  revision: number;
-  digest: string;
-  compiled_toml: string;
-  verify_report: Record<string, unknown>;
-  signature_b64: string;
-  ring_assignments: Record<string, number>;
-  notes: string;
-  published_by: string;
-  created_at: string;
-}
-
-export interface NamespaceStateSummary {
-  namespace: string;
-  head_seq: number;
-  item_count: number;
-  converged_nodes: number;
-  total_online_nodes: number;
-}
-
-export interface ControlStateItem {
-  cluster_id: string;
-  namespace: string;
-  item_key: string;
-  seq: number;
-  payload: unknown;
-  updated_at: string;
-}
-
-export interface ControlEvent {
-  seq: number;
-  cluster_id: string;
-  namespace: string;
-  item_key: string;
-  op: 'upsert' | 'delete' | string;
-  payload?: unknown;
-  created_at: string;
-}
-
-export interface NamespaceStateResponse {
-  namespace: string;
-  head_seq: number;
-  items: ControlStateItem[];
-  recent_events: ControlEvent[];
-}
-
-export type SecretDeliveryMode = 'vault' | 'env_ref';
-export type SecretScopeType = 'org' | 'cluster';
-
-export interface SecretMeta {
-  id: string;
-  org_id: string;
-  scope_type: SecretScopeType;
-  scope_id: string;
-  slug: string;
-  description: string;
-  delivery_mode: SecretDeliveryMode;
-  env_var_name?: string | null;
-  key_version: number;
-  metadata: Record<string, unknown>;
-  etag: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface UserWithRoles {
-  user: UserSummary;
-  bindings: RoleBinding[];
-}
-
-export interface ApiTokenMeta {
-  id: string;
-  org_id: string;
-  name: string;
-  prefix: string;
-  role: Role;
-  cluster_id?: string | null;
-  created_by: string;
-  expires_at?: string | null;
-  last_used_at?: string | null;
-  revoked_at?: string | null;
-  created_at: string;
-}
-
-export interface CreatedApiToken {
-  token: ApiTokenMeta;
-  plaintext_token: string;
-}
-
-export interface OidcProviderRecord {
-  id: string;
-  org_id: string;
-  slug: string;
-  display_name: string;
-  issuer_url: string;
-  client_id: string;
-  client_secret_ref?: string | null;
-  scopes: string;
-  group_claim: string;
-  role_mappings: Record<string, Role>;
-  enabled: boolean;
-  etag: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface AdminAuditEntry {
-  seq: number;
-  ts: string;
-  actor_type: string;
-  actor_id: string;
-  actor_ip?: string | null;
-  org_id?: string | null;
-  cluster_id?: string | null;
-  action: string;
-  resource_type: string;
-  resource_id: string;
-  diff?: unknown;
-  prev_hash: string;
-  entry_hash: string;
-}
-
-export interface AuditChainVerification {
-  valid: boolean;
-  checked_entries: number;
-  first_tampered_seq?: number | null;
-  message?: string | null;
-}
+export * from './types';
 
 export class ApiProblemError extends Error {
   status: number;
@@ -304,7 +123,7 @@ export class ApiProblemError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function rawFetch(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -315,12 +134,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers,
   });
 
-  if (resp.status === 204) {
-    return undefined as T;
-  }
-
-  const contentType = resp.headers.get('content-type') || '';
   if (!resp.ok) {
+    const contentType = resp.headers.get('content-type') || '';
     if (contentType.includes('json')) {
       const problem = await resp.json().catch(() => ({}));
       throw new ApiProblemError(
@@ -334,10 +149,61 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiProblemError(resp.status, `HTTP ${resp.status}`, text);
   }
 
+  return resp;
+}
+
+async function parseResponseBody<T>(resp: Response): Promise<T> {
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  const contentType = resp.headers.get('content-type') || '';
   if (contentType.includes('json')) {
     return (await resp.json()) as T;
   }
   return (await resp.text()) as unknown as T;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await rawFetch(path, init);
+  return parseResponseBody<T>(resp);
+}
+
+async function requestWithEtag<T>(
+  path: string,
+  init?: RequestInit
+): Promise<{ data: T; etag: string | null }> {
+  const resp = await rawFetch(path, init);
+  const etag = resp.headers.get('etag');
+  const data = await parseResponseBody<T>(resp);
+  return { data, etag };
+}
+
+function buildQueryString(params?: Record<string, string | number | boolean | null | undefined>): string {
+  if (!params) return '';
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null) continue;
+    const str = String(v);
+    if (str.trim() === '') continue;
+    search.set(k, str);
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : '';
+}
+
+function ifMatchHeaders(etag?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (etag && etag.trim() !== '') {
+    headers['If-Match'] = etag;
+  }
+  return headers;
+}
+
+function studioQuery(target?: StudioTargetQuery): string {
+  return buildQueryString({
+    route: target?.route,
+    route_group: target?.route_group,
+  });
 }
 
 export const api = {
@@ -369,6 +235,11 @@ export const api = {
   logout: () => request<void>('/api/v1/auth/logout', { method: 'POST' }),
   getMe: () => request<MeResponse>('/api/v1/auth/me'),
 
+  listPluginSchemas: (pack?: PluginPack) =>
+    request<PluginDescriptorDto[]>(
+      pack ? `/api/v1/plugins/schemas?pack=${encodeURIComponent(pack)}` : '/api/v1/plugins/schemas'
+    ),
+
   listOrgs: () => request<Organization[]>('/api/v1/orgs'),
   createOrg: (slug: string, name: string) =>
     request<Organization>('/api/v1/orgs', {
@@ -392,6 +263,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getCluster: (cluster: string) => request<Cluster>(`/api/v1/clusters/${cluster}`),
+  updateCluster: (cluster: string, payload: UpdateClusterInput, etag?: string) => {
+    const headers: Record<string, string> = {};
+    if (etag) headers['If-Match'] = etag;
+    return request<Cluster>(`/api/v1/clusters/${cluster}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
 
   listNodes: (cluster: string) => request<NodeRecord[]>(`/api/v1/clusters/${cluster}/nodes`),
   updateNodeLabels: (cluster: string, nodeId: string, labels: Record<string, string>) =>
@@ -422,6 +302,8 @@ export const api = {
 
   listResources: (cluster: string) =>
     request<TopologyResource[]>(`/api/v1/clusters/${cluster}/resources`),
+  getResource: (cluster: string, kind: TopologyResourceKind, slug: string) =>
+    request<TopologyResource>(`/api/v1/clusters/${cluster}/resources/${kind}/${slug}`),
   upsertResource: (
     cluster: string,
     kind: TopologyResourceKind,
@@ -446,12 +328,63 @@ export const api = {
       headers,
     });
   },
+
+  listTypedResources: (cluster: string, endpoint: TypedResourceEndpoint) =>
+    request<TopologyResource[]>(`/api/v1/clusters/${cluster}/${endpoint}`),
+  listRoutesWithEtag: (cluster: string) =>
+    requestWithEtag<TopologyResource[]>(`/api/v1/clusters/${cluster}/routes`),
+  getTypedResource: (cluster: string, endpoint: TypedResourceEndpoint, slug: string) =>
+    request<TopologyResource>(`/api/v1/clusters/${cluster}/${endpoint}/${slug}`),
+  upsertTypedResource: (
+    cluster: string,
+    endpoint: TypedResourceEndpoint,
+    slug: string,
+    spec: unknown,
+    opts?: { etag?: string; sortOrder?: number; autoPublish?: boolean }
+  ) => {
+    const headers: Record<string, string> = {};
+    if (opts?.etag) headers['If-Match'] = opts.etag;
+    const qs = opts?.autoPublish ? '?auto_publish=true' : '';
+    return request<TopologyResource>(`/api/v1/clusters/${cluster}/${endpoint}/${slug}${qs}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ spec, sort_order: opts?.sortOrder }),
+    });
+  },
+  deleteTypedResource: (
+    cluster: string,
+    endpoint: TypedResourceEndpoint,
+    slug: string,
+    etag?: string
+  ) => {
+    const headers: Record<string, string> = {};
+    if (etag) headers['If-Match'] = etag;
+    return request<void>(`/api/v1/clusters/${cluster}/${endpoint}/${slug}`, {
+      method: 'DELETE',
+      headers,
+    });
+  },
+  reorderRoutes: (cluster: string, order: string[], etag?: string) => {
+    const headers: Record<string, string> = {};
+    if (etag) headers['If-Match'] = etag;
+    return requestWithEtag<TopologyResource[]>(`/api/v1/clusters/${cluster}/routes:reorder`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ order }),
+    });
+  },
+
   validateDraft: (cluster: string) =>
     request<ValidateDraftResult>(`/api/v1/clusters/${cluster}/validate`, { method: 'POST' }),
-  importToml: (cluster: string, toml: string) =>
-    request<ValidateDraftResult>(`/api/v1/clusters/${cluster}/import-toml`, {
+  importToml: (cluster: string, payload: ImportTomlInput) =>
+    request<ImportTomlResult>(`/api/v1/clusters/${cluster}/import-toml`, {
       method: 'POST',
-      body: JSON.stringify({ toml }),
+      body: JSON.stringify(payload),
+    }),
+  simulateCluster: (cluster: string, payload: SimulateClusterInput) =>
+    request<SimulateOutputDto>(`/api/v1/clusters/${cluster}/simulate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   listRevisions: (cluster: string) =>
@@ -465,15 +398,24 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   rollbackRevision: (cluster: string, rev: number, ringSelector = '*') =>
-    request<Cluster>(`/api/v1/clusters/${cluster}/revisions/${rev}/rollback`, {
+    request<Cluster>(`/api/v1/clusters/${cluster}/revisions/${rev}:rollback`, {
       method: 'POST',
       body: JSON.stringify({ ring_selector: ringSelector }),
     }),
   promoteRevision: (cluster: string, rev: number, ringSelector = '*') =>
-    request<Cluster>(`/api/v1/clusters/${cluster}/revisions/${rev}/promote`, {
+    request<Cluster>(`/api/v1/clusters/${cluster}/revisions/${rev}:promote`, {
       method: 'POST',
       body: JSON.stringify({ ring_selector: ringSelector }),
     }),
+  diffRevisions: (cluster: string, rev: string | number, against?: string | number) => {
+    const qs =
+      against !== undefined && against !== ''
+        ? `?against=${encodeURIComponent(String(against))}`
+        : '';
+    return request<RevisionDiffResult>(
+      `/api/v1/clusters/${cluster}/revisions/${encodeURIComponent(String(rev))}/diff${qs}`
+    );
+  },
 
   listStateNamespaces: (cluster: string) =>
     request<NamespaceStateSummary[]>(`/api/v1/clusters/${cluster}/state`),
@@ -529,6 +471,7 @@ export const api = {
       password: string;
       role: Role;
       cluster_id?: string | null;
+      team_id?: string | null;
     }
   ) =>
     request<UserWithRoles>(`/api/v1/orgs/${org}/users`, {
@@ -537,7 +480,7 @@ export const api = {
     }),
   createRoleBinding: (
     org: string,
-    payload: { user_id: string; role: Role; cluster_id?: string | null }
+    payload: { user_id: string; role: Role; cluster_id?: string | null; team_id?: string | null }
   ) =>
     request<RoleBinding>(`/api/v1/orgs/${org}/role-bindings`, {
       method: 'POST',
@@ -545,6 +488,350 @@ export const api = {
     }),
   deleteRoleBinding: (org: string, id: string) =>
     request<void>(`/api/v1/orgs/${org}/role-bindings/${id}`, { method: 'DELETE' }),
+
+  // ---------------------------------------------------------------------------
+  // RFC 0025: Teams, Virtual Keys, Budgets, Pricing, AI Studio & FinOps
+  // ---------------------------------------------------------------------------
+
+  listTeams: (org: string) => request<Team[]>(`/api/v1/orgs/${org}/teams`),
+  getTeam: (org: string, team: string) =>
+    request<Team>(`/api/v1/orgs/${org}/teams/${encodeURIComponent(team)}`),
+  upsertTeam: (org: string, team: string, payload: UpsertTeamInput, etag?: string) =>
+    request<Team>(`/api/v1/orgs/${org}/teams/${encodeURIComponent(team)}`, {
+      method: 'PUT',
+      headers: ifMatchHeaders(etag),
+      body: JSON.stringify(payload),
+    }),
+  deleteTeam: (org: string, team: string, etag?: string) =>
+    request<void>(`/api/v1/orgs/${org}/teams/${encodeURIComponent(team)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(etag),
+    }),
+
+  listVirtualKeys: (
+    org: string,
+    params?: { cluster?: string; team_id?: string; team?: string; owner_user_id?: string }
+  ) =>
+    request<AiVirtualKey[]>(
+      `/api/v1/orgs/${org}/virtual-keys${buildQueryString({
+        cluster: params?.cluster,
+        team_id: params?.team_id,
+        team: params?.team,
+        owner_user_id: params?.owner_user_id,
+      })}`
+    ),
+  getVirtualKey: (org: string, keyId: string) =>
+    request<AiVirtualKey>(`/api/v1/orgs/${org}/virtual-keys/${encodeURIComponent(keyId)}`),
+  createVirtualKey: (org: string, payload: CreateVirtualKeyInput) =>
+    request<CreatedVirtualKey>(`/api/v1/orgs/${org}/virtual-keys`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateVirtualKey: (
+    org: string,
+    keyId: string,
+    payload: UpdateVirtualKeyInput,
+    etag?: string
+  ) =>
+    request<UpdateVirtualKeyResponse>(
+      `/api/v1/orgs/${org}/virtual-keys/${encodeURIComponent(keyId)}`,
+      {
+        method: 'PATCH',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload),
+      }
+    ),
+  rotateVirtualKey: (
+    org: string,
+    keyId: string,
+    payload?: RotateVirtualKeyInput,
+    etag?: string
+  ) =>
+    request<RotateVirtualKeyResult>(
+      `/api/v1/orgs/${org}/virtual-keys/${encodeURIComponent(keyId)}:rotate`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+  revokeVirtualKey: (org: string, keyId: string, etag?: string) =>
+    request<RevokeVirtualKeyResult>(
+      `/api/v1/orgs/${org}/virtual-keys/${encodeURIComponent(keyId)}:revoke`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+  deleteVirtualKey: (org: string, keyId: string, etag?: string) =>
+    request<RevokeVirtualKeyResult>(
+      `/api/v1/orgs/${org}/virtual-keys/${encodeURIComponent(keyId)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+
+  listAiBudgets: (cluster: string) =>
+    request<AiBudgetRecord[]>(`/api/v1/clusters/${cluster}/ai/budgets`),
+  upsertOrgAiBudget: (
+    cluster: string,
+    orgSlug: string,
+    payload: UpsertAiBudgetInput,
+    etag?: string
+  ) =>
+    request<AiBudgetMutationResult>(
+      `/api/v1/clusters/${cluster}/ai/budgets/org/${encodeURIComponent(orgSlug)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteOrgAiBudget: (cluster: string, orgSlug: string, etag?: string) =>
+    request<ConvergenceStatus>(
+      `/api/v1/clusters/${cluster}/ai/budgets/org/${encodeURIComponent(orgSlug)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+  upsertTeamAiBudget: (
+    cluster: string,
+    teamSlug: string,
+    payload: UpsertAiBudgetInput,
+    etag?: string
+  ) =>
+    request<AiBudgetMutationResult>(
+      `/api/v1/clusters/${cluster}/ai/budgets/team/${encodeURIComponent(teamSlug)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteTeamAiBudget: (cluster: string, teamSlug: string, etag?: string) =>
+    request<ConvergenceStatus>(
+      `/api/v1/clusters/${cluster}/ai/budgets/team/${encodeURIComponent(teamSlug)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+
+  getAiPricing: (cluster: string) =>
+    request<PricingCatalogResponse>(`/api/v1/clusters/${cluster}/ai/pricing`),
+  bulkUpsertAiPricing: (cluster: string, payload: BulkUpsertPricingInput) =>
+    request<BulkUpsertPricingResponse>(`/api/v1/clusters/${cluster}/ai/pricing`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  upsertAiModelPricing: (
+    cluster: string,
+    modelPattern: string,
+    pricing: ModelPricing,
+    etag?: string
+  ) =>
+    request<AiPricingMutationResult>(
+      `/api/v1/clusters/${cluster}/ai/pricing/${encodeURIComponent(modelPattern)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(pricing),
+      }
+    ),
+  deleteAiModelPricing: (cluster: string, modelPattern: string, etag?: string) =>
+    request<ConvergenceStatus>(
+      `/api/v1/clusters/${cluster}/ai/pricing/${encodeURIComponent(modelPattern)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+  importAiPricing: (cluster: string, payload: ImportPricingInput) =>
+    request<ImportPricingResult>(`/api/v1/clusters/${cluster}/ai/pricing:import`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listAiProviders: (cluster: string, target?: StudioTargetQuery) =>
+    request<AiProviderDto[]>(`/api/v1/clusters/${cluster}/ai/providers${studioQuery(target)}`),
+  getAiProvider: (cluster: string, slug: string, target?: StudioTargetQuery) =>
+    request<AiProviderDto>(
+      `/api/v1/clusters/${cluster}/ai/providers/${encodeURIComponent(slug)}${studioQuery(target)}`
+    ),
+  upsertAiProvider: (
+    cluster: string,
+    slug: string,
+    payload: UpsertAiProviderInput,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<AiProviderDto>(
+      `/api/v1/clusters/${cluster}/ai/providers/${encodeURIComponent(slug)}${studioQuery(opts?.target)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(opts?.etag),
+        body: JSON.stringify(stripNullsFromValue(payload) ?? {}),
+      }
+    ),
+  deleteAiProvider: (
+    cluster: string,
+    slug: string,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<void>(
+      `/api/v1/clusters/${cluster}/ai/providers/${encodeURIComponent(slug)}${studioQuery(opts?.target)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(opts?.etag),
+      }
+    ),
+
+  listAiModels: (cluster: string, target?: StudioTargetQuery) =>
+    request<AiModelsListResponse>(`/api/v1/clusters/${cluster}/ai/models${studioQuery(target)}`),
+  getAiModel: (cluster: string, slug: string, target?: StudioTargetQuery) =>
+    request<AiModelAliasDto>(
+      `/api/v1/clusters/${cluster}/ai/models/${encodeURIComponent(slug)}${studioQuery(target)}`
+    ),
+  upsertAiModel: (
+    cluster: string,
+    slug: string,
+    payload: ModelEntryConfig,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<AiModelAliasDto>(
+      `/api/v1/clusters/${cluster}/ai/models/${encodeURIComponent(slug)}${studioQuery(opts?.target)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(opts?.etag),
+        body: JSON.stringify(stripNullsFromValue(payload) ?? payload),
+      }
+    ),
+  deleteAiModel: (
+    cluster: string,
+    slug: string,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<void>(
+      `/api/v1/clusters/${cluster}/ai/models/${encodeURIComponent(slug)}${studioQuery(opts?.target)}`
+      ,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(opts?.etag),
+      }
+    ),
+
+  getAiRouting: (cluster: string, target?: StudioTargetQuery) =>
+    request<AiStudioPluginResponse<AiModelRouterConfig>>(
+      `/api/v1/clusters/${cluster}/ai/routing${studioQuery(target)}`
+    ),
+  upsertAiRouting: (
+    cluster: string,
+    payload: AiModelRouterConfig,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<AiStudioPluginResponse<AiModelRouterConfig>>(
+      `/api/v1/clusters/${cluster}/ai/routing${studioQuery(opts?.target)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(opts?.etag),
+        body: JSON.stringify(stripNullsFromValue(payload) ?? {}),
+      }
+    ),
+
+  getAiCache: (cluster: string, target?: StudioTargetQuery) =>
+    request<AiStudioPluginResponse<AiCacheConfig>>(
+      `/api/v1/clusters/${cluster}/ai/cache${studioQuery(target)}`
+    ),
+  upsertAiCache: (
+    cluster: string,
+    payload: AiCacheConfig,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<AiStudioPluginResponse<AiCacheConfig>>(
+      `/api/v1/clusters/${cluster}/ai/cache${studioQuery(opts?.target)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(opts?.etag),
+        body: JSON.stringify(stripNullsFromValue(payload) ?? {}),
+      }
+    ),
+  deleteAiCache: (cluster: string, opts?: { etag?: string; target?: StudioTargetQuery }) =>
+    request<void>(`/api/v1/clusters/${cluster}/ai/cache${studioQuery(opts?.target)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(opts?.etag),
+    }),
+
+  getAiGuardrails: (cluster: string, target?: StudioTargetQuery) =>
+    request<AiStudioPluginResponse<AiGuardrailsConfig>>(
+      `/api/v1/clusters/${cluster}/ai/guardrails${studioQuery(target)}`
+    ),
+  upsertAiGuardrails: (
+    cluster: string,
+    payload: AiGuardrailsConfig,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<AiStudioPluginResponse<AiGuardrailsConfig>>(
+      `/api/v1/clusters/${cluster}/ai/guardrails${studioQuery(opts?.target)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(opts?.etag),
+        body: JSON.stringify(stripNullsFromValue(payload) ?? {}),
+      }
+    ),
+  deleteAiGuardrails: (cluster: string, opts?: { etag?: string; target?: StudioTargetQuery }) =>
+    request<void>(`/api/v1/clusters/${cluster}/ai/guardrails${studioQuery(opts?.target)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(opts?.etag),
+    }),
+
+  testAiGuardrails: (
+    cluster: string,
+    payload: GuardrailTestRequest,
+    target?: StudioTargetQuery
+  ) =>
+    request<GuardrailTestResponse>(
+      `/api/v1/clusters/${cluster}/ai/guardrails:test${studioQuery(target)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  runAiPlayground: (cluster: string, payload: PlaygroundRunRequest) =>
+    request<PlaygroundRunResponse>(`/api/v1/clusters/${cluster}/ai/playground:run`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getFinopsSummary: (org: string, params?: FinopsQueryParams) =>
+    request<FinopsSummary>(
+      `/api/v1/orgs/${org}/finops/summary${buildQueryString(params as Record<string, string | number | boolean | null | undefined>)}`
+    ),
+  getFinopsTimeseries: (org: string, params?: FinopsQueryParams) =>
+    request<FinopsTimeseriesBucket[]>(
+      `/api/v1/orgs/${org}/finops/timeseries${buildQueryString(params as Record<string, string | number | boolean | null | undefined>)}`
+    ),
+  getFinopsBreakdown: (org: string, params?: FinopsQueryParams) =>
+    request<FinopsBreakdownRow[]>(
+      `/api/v1/orgs/${org}/finops/breakdown${buildQueryString(params as Record<string, string | number | boolean | null | undefined>)}`
+    ),
+  getFinopsEvents: (org: string, params?: FinopsQueryParams) =>
+    request<AiUsageEventRecord[]>(
+      `/api/v1/orgs/${org}/finops/events${buildQueryString(params as Record<string, string | number | boolean | null | undefined>)}`
+    ),
+  exportFinopsCsv: async (org: string, params?: FinopsQueryParams): Promise<Blob> => {
+    const resp = await rawFetch(
+      `/api/v1/orgs/${org}/finops/export.csv${buildQueryString(params as Record<string, string | number | boolean | null | undefined>)}`
+    );
+    return resp.blob();
+  },
+  exportFinopsJson: async (org: string, params?: FinopsQueryParams): Promise<Blob> => {
+    const resp = await rawFetch(
+      `/api/v1/orgs/${org}/finops/export.json${buildQueryString(params as Record<string, string | number | boolean | null | undefined>)}`
+    );
+    return resp.blob();
+  },
 
   listApiTokens: (org: string) => request<ApiTokenMeta[]>(`/api/v1/orgs/${org}/api-tokens`),
   createApiToken: (
@@ -586,10 +873,273 @@ export const api = {
   deleteOidcProvider: (org: string, slug: string) =>
     request<void>(`/api/v1/orgs/${org}/oidc-providers/${slug}`, { method: 'DELETE' }),
 
-  listAdminAudit: (limit = 100) =>
-    request<AdminAuditEntry[]>(`/api/v1/audit/admin?limit=${limit}`),
+  listAdminAudit: (params?: { limit?: number; org?: string; cluster?: string }) =>
+    request<AdminAuditEntry[]>(
+      `/api/v1/audit/admin${buildQueryString({
+        limit: params?.limit ?? 100,
+        org: params?.org,
+        cluster: params?.cluster,
+      })}`
+    ),
   verifyAdminAudit: () => request<AuditChainVerification>('/api/v1/audit/admin:verify'),
+
+  // ---------------------------------------------------------------------------
+  // RFC 0026: MCP Governance, Catalog, Agent ACLs, Approvals & Kill-Switch
+  // ---------------------------------------------------------------------------
+
+  listMcpServers: (cluster: string, target?: StudioTargetQuery) =>
+    request<McpServerDto[]>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/servers${studioQuery(target)}`
+    ),
+  getMcpServer: (cluster: string, slug: string, target?: StudioTargetQuery) =>
+    request<McpServerDto>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/servers/${encodeURIComponent(slug)}${studioQuery(target)}`
+    ),
+  upsertMcpServer: (
+    cluster: string,
+    slug: string,
+    payload: UpsertMcpServerInput,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<McpServerDto>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/servers/${encodeURIComponent(slug)}${studioQuery(opts?.target)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(opts?.etag),
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteMcpServer: (
+    cluster: string,
+    slug: string,
+    opts?: { etag?: string; target?: StudioTargetQuery }
+  ) =>
+    request<void>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/servers/${encodeURIComponent(slug)}${studioQuery(opts?.target)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(opts?.etag),
+      }
+    ),
+
+  listMcpCatalog: (
+    cluster: string,
+    params?: { server?: string; kind?: string; risk?: string; search?: string }
+  ) =>
+    request<McpCatalogEntry[]>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/catalog${buildQueryString({
+        server: params?.server,
+        kind: params?.kind,
+        risk: params?.risk,
+        search: params?.search,
+      })}`
+    ),
+  updateMcpCatalogRisk: (
+    cluster: string,
+    entryId: string,
+    riskLevel: McpRiskLevel,
+    etag?: string
+  ) =>
+    request<McpCatalogEntry>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/catalog/${encodeURIComponent(entryId)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify({ risk_level: riskLevel }),
+      }
+    ),
+
+  listMcpAgents: (cluster: string) =>
+    request<McpAgentAcl[]>(`/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/agents`),
+  getMcpAgent: (cluster: string, agentId: string) =>
+    request<McpAgentAcl>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/agents/${encodeURIComponent(agentId)}`
+    ),
+  upsertMcpAgent: (
+    cluster: string,
+    agentId: string,
+    payload: UpsertMcpAgentInput,
+    etag?: string
+  ) =>
+    request<McpAgentMutationResult>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/agents/${encodeURIComponent(agentId)}`,
+      {
+        method: 'PUT',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteMcpAgent: (cluster: string, agentId: string, etag?: string) =>
+    request<ConvergenceStatus>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/agents/${encodeURIComponent(agentId)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+
+  testMcpPolicy: (
+    cluster: string,
+    payload: McpPolicyTestRequest,
+    target?: StudioTargetQuery
+  ) =>
+    request<McpPolicyTestResponse>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/policy:test${studioQuery(target)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  listMcpApprovals: (
+    cluster: string,
+    params?: { status?: string; principal_id?: string }
+  ) =>
+    request<McpApprovalRecord[]>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/approvals${buildQueryString({
+        status: params?.status,
+        principal_id: params?.principal_id,
+      })}`
+    ),
+  getMcpApproval: (cluster: string, id: string) =>
+    request<McpApprovalRecord>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/approvals/${encodeURIComponent(id)}`
+    ),
+  approveMcpApproval: (
+    cluster: string,
+    id: string,
+    payload?: McpApprovalDecisionInput,
+    etag?: string
+  ) =>
+    request<McpApprovalDecisionResult>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/approvals/${encodeURIComponent(id)}:approve`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+  denyMcpApproval: (
+    cluster: string,
+    id: string,
+    payload?: McpApprovalDecisionInput,
+    etag?: string
+  ) =>
+    request<McpApprovalDecisionResult>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/approvals/${encodeURIComponent(id)}:deny`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+  mcpApprovalsStreamUrl: (cluster: string) =>
+    `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/approvals/stream`,
+
+  listMcpKillSwitches: (cluster: string, includeInactive = false) =>
+    request<McpKillSwitchRecord[]>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/kill-switch${buildQueryString({
+        include_inactive: includeInactive ? true : undefined,
+      })}`
+    ),
+  createMcpKillSwitch: (cluster: string, payload: CreateMcpKillSwitchInput) =>
+    request<McpKillSwitchMutationResult>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/kill-switch`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteMcpKillSwitch: (cluster: string, id: string, etag?: string) =>
+    request<ConvergenceStatus>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/kill-switch/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(etag),
+      }
+    ),
+
+  listMcpIncidents: (cluster: string, status?: string) =>
+    request<McpIncidentRecord[]>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/incidents${buildQueryString({
+        status,
+      })}`
+    ),
+  createMcpIncident: (cluster: string, payload: RecordMcpIncidentInput) =>
+    request<McpIncidentRecord>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/incidents`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  resolveMcpIncident: (
+    cluster: string,
+    id: string,
+    payload?: ResolveMcpIncidentInput,
+    etag?: string
+  ) =>
+    request<McpIncidentRecord>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/mcp/incidents/${encodeURIComponent(id)}:resolve`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(etag),
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+
+  // ---------------------------------------------------------------------------
+  // RFC 0027: Observability, Trace Explorer, Security Audit & Golden Signals
+  // ---------------------------------------------------------------------------
+
+  searchTraces: (cluster: string, params?: TraceSearchParams) =>
+    request<TraceSearchPage>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/traces${buildQueryString(
+        params as Record<string, string | number | boolean | null | undefined>
+      )}`
+    ),
+
+  getTraceCorrelation: (cluster: string, traceId: string, includeSession = true) =>
+    request<TraceCorrelationResponse>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/traces/${encodeURIComponent(traceId)}${buildQueryString({
+        include_session: includeSession,
+      })}`
+    ),
+
+  tracesStreamUrl: (cluster: string, params?: TraceStreamParams) =>
+    `/api/v1/clusters/${encodeURIComponent(cluster)}/traces/stream${buildQueryString(
+      params as Record<string, string | number | boolean | null | undefined>
+    )}`,
+
+  getMetricsSummary: (cluster: string, params?: MetricsQueryParams) =>
+    request<MetricsSummaryDto>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/metrics/summary${buildQueryString(
+        params as Record<string, string | number | boolean | null | undefined>
+      )}`
+    ),
+
+  getMetricsTimeseries: (cluster: string, params?: MetricsQueryParams) =>
+    request<MetricsTimeseriesResponse>(
+      `/api/v1/clusters/${encodeURIComponent(cluster)}/metrics/timeseries${buildQueryString(
+        params as Record<string, string | number | boolean | null | undefined>
+      )}`
+    ),
+
+  listSecurityAudit: (params?: SecurityAuditQueryParams) =>
+    request<SecurityAuditPage>(
+      `/api/v1/audit/security${buildQueryString(
+        params as Record<string, string | number | boolean | null | undefined>
+      )}`
+    ),
 };
+
+export function getX509Meta(secret: SecretMeta | undefined | null): X509CertMetadata | null {
+  const raw = secret?.metadata?.x509;
+  if (!raw || typeof raw !== 'object') return null;
+  const x = raw as Partial<X509CertMetadata>;
+  if (typeof x.subject !== 'string' || typeof x.days_remaining !== 'number') return null;
+  return x as X509CertMetadata;
+}
 
 export function slugify(input: string): string {
   return input
@@ -613,12 +1163,23 @@ export function formatRelativeTime(iso: string): string {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
+export function formatTimeUntil(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.floor((ts - Date.now()) / 1000);
+  if (diffSec <= 0) return 'expired';
+  if (diffSec < 60) return 'in < 1m';
+  const mins = Math.ceil(diffSec / 60);
+  if (mins < 60) return `in ${mins}m`;
+  const hrs = Math.round(diffSec / 3600);
+  if (hrs <= 24) return `in ${hrs}h`;
+  return `in ${Math.floor(diffSec / 86400)}d`;
+}
+
 export function shortDigest(digest: string): string {
   const raw = digest.replace(/^sha256:/, '');
   return raw ? raw.slice(0, 12) : '—';
 }
-
-export type ConnectCommandMode = 'binary' | 'cargo' | 'docker';
 
 export function buildShuntConnectCommand(opts: {
   controlPlaneUrl: string;
@@ -633,7 +1194,9 @@ export function buildShuntConnectCommand(opts: {
   const labels = opts.labels?.trim();
 
   if (mode === 'docker') {
-    const cpUrl = opts.controlPlaneUrl.replace('127.0.0.1', 'host.docker.internal').replace('localhost', 'host.docker.internal');
+    const cpUrl = opts.controlPlaneUrl
+      .replace('127.0.0.1', 'host.docker.internal')
+      .replace('localhost', 'host.docker.internal');
     const lines = [
       `docker run --rm -p 8080:8080 \\`,
       `  -e SHUNT_NODE_TOKEN="${opts.token}" \\`,

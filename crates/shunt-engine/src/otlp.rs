@@ -6,18 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::Uri;
 use http::header::{self, HeaderName, HeaderValue};
-use http::{Method, Request, Uri};
-use http_body_util::{BodyExt, Full};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
-use shunt_plugin_sdk::{SpanRecord, SpanValue, TelemetrySink};
+use shunt_plugin_sdk::{
+    HttpClient, HttpClientError, HttpRequest, SpanRecord, SpanValue, TelemetrySink,
+};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
-use crate::tls::UpstreamTlsConfig;
-use crate::upstream::ShuntConnector;
+use crate::http_client::{CoreHttpClient, CoreHttpClientConfig};
 
 /// Configuration for the zero-dependency OTLP/HTTP JSON trace exporter (`POST /v1/traces`).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -114,6 +112,7 @@ enum ExporterCommand {
 /// When the bounded queue is full, excess spans are dropped and counted under `spans_dropped`.
 pub struct OtlpHttpExporter {
     config: Arc<OtlpExporterConfig>,
+    http_client: Option<Arc<dyn HttpClient>>,
     tx: mpsc::Sender<ExporterCommand>,
     pending_rx: Mutex<Option<mpsc::Receiver<ExporterCommand>>>,
     stats: Arc<AtomicOtlpStats>,
@@ -123,6 +122,7 @@ impl fmt::Debug for OtlpHttpExporter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OtlpHttpExporter")
             .field("config", &self.config)
+            .field("has_custom_http_client", &self.http_client.is_some())
             .field("stats", &self.stats.snapshot())
             .finish()
     }
@@ -134,10 +134,18 @@ impl OtlpHttpExporter {
         let (tx, rx) = mpsc::channel(cap);
         Self {
             config: Arc::new(config),
+            http_client: None,
             tx,
             pending_rx: Mutex::new(Some(rx)),
             stats: Arc::new(AtomicOtlpStats::default()),
         }
+    }
+
+    /// Configures a shared outbound [`HttpClient`] (e.g. `ControlPlaneHttpClient` for relative
+    /// `/ingest/v1/traces` endpoints and node bearer authentication).
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = Some(client);
+        self
     }
 
     pub fn config(&self) -> &OtlpExporterConfig {
@@ -165,8 +173,9 @@ impl OtlpHttpExporter {
         };
         if let Some(rx) = rx {
             let cfg = Arc::clone(&self.config);
+            let http_client = self.http_client.clone();
             let stats = Arc::clone(&self.stats);
-            handle.spawn(run_exporter_loop(cfg, rx, stats));
+            handle.spawn(run_exporter_loop(cfg, http_client, rx, stats));
         }
         true
     }
@@ -244,26 +253,32 @@ impl TelemetrySink for OtlpHttpExporter {
 
 async fn run_exporter_loop(
     config: Arc<OtlpExporterConfig>,
+    http_client: Option<Arc<dyn HttpClient>>,
     mut rx: mpsc::Receiver<ExporterCommand>,
     stats: Arc<AtomicOtlpStats>,
 ) {
     let batch_limit = config.batch_size.max(1);
     let flush_interval = config.flush_interval.max(Duration::from_millis(10));
 
-    let tls_cfg = UpstreamTlsConfig {
-        extra_ca_pem: None,
-        insecure_skip_verify: config.insecure_skip_verify,
-        alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-    };
-    let connector = match ShuntConnector::new(Duration::from_secs(5), &tls_cfg) {
-        Ok(c) => c,
-        Err(err) => {
-            warn!(error = %err, "failed to initialize OTLP HTTP TLS connector; disabling export");
-            return;
+    let client: Arc<dyn HttpClient> = match http_client {
+        Some(c) => c,
+        None => {
+            let client_cfg = CoreHttpClientConfig {
+                connect_timeout: Duration::from_secs(5),
+                default_timeout: config.export_timeout,
+                default_max_response_bytes: 64 * 1024,
+                insecure_skip_verify: config.insecure_skip_verify,
+                ..CoreHttpClientConfig::default()
+            };
+            match CoreHttpClient::new(client_cfg) {
+                Ok(c) => Arc::new(c),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize OTLP HTTP TLS connector; disabling export");
+                    return;
+                }
+            }
         }
     };
-    let client: Client<ShuntConnector, Full<Bytes>> =
-        Client::builder(TokioExecutor::new()).build(connector);
 
     let mut batch: Vec<SpanRecord> = Vec::with_capacity(batch_limit.min(512));
     let mut ticker = tokio::time::interval(flush_interval);
@@ -278,7 +293,7 @@ async fn run_exporter_loop(
                     Some(ExporterCommand::Span(span)) => {
                         batch.push(*span);
                         if batch.len() >= batch_limit {
-                            export_batch(&client, &config, &mut batch, &stats).await;
+                            export_batch(client.as_ref(), &config, &mut batch, &stats).await;
                         }
                     }
                     Some(ExporterCommand::Flush(done)) => {
@@ -288,13 +303,13 @@ async fn run_exporter_loop(
                             }
                         }
                         if !batch.is_empty() {
-                            export_batch(&client, &config, &mut batch, &stats).await;
+                            export_batch(client.as_ref(), &config, &mut batch, &stats).await;
                         }
                         let _ = done.send(());
                     }
                     None => {
                         if !batch.is_empty() {
-                            export_batch(&client, &config, &mut batch, &stats).await;
+                            export_batch(client.as_ref(), &config, &mut batch, &stats).await;
                         }
                         break;
                     }
@@ -302,7 +317,7 @@ async fn run_exporter_loop(
             }
             _ = ticker.tick() => {
                 if !batch.is_empty() {
-                    export_batch(&client, &config, &mut batch, &stats).await;
+                    export_batch(client.as_ref(), &config, &mut batch, &stats).await;
                 }
             }
         }
@@ -310,7 +325,7 @@ async fn run_exporter_loop(
 }
 
 async fn export_batch(
-    client: &Client<ShuntConnector, Full<Bytes>>,
+    client: &dyn HttpClient,
     config: &OtlpExporterConfig,
     batch: &mut Vec<SpanRecord>,
     stats: &AtomicOtlpStats,
@@ -329,54 +344,46 @@ async fn export_batch(
         }
     };
 
-    let mut req_builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json");
+    let mut req = HttpRequest::post(uri)
+        .with_timeout(config.export_timeout)
+        .with_max_response_bytes(64 * 1024)
+        .with_header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
+        .with_body(Bytes::from(payload));
 
     for (k, v) in &config.headers {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
         ) {
-            req_builder = req_builder.header(name, val);
+            req.headers.insert(name, val);
         }
     }
 
-    let req = match req_builder.body(Full::new(Bytes::from(payload))) {
-        Ok(r) => r,
-        Err(err) => {
-            warn!(error = %err, "failed to construct OTLP HTTP request");
-            stats.export_errors.fetch_add(1, Ordering::Relaxed);
-            stats.spans_failed.fetch_add(count, Ordering::Relaxed);
-            return;
-        }
-    };
-
-    let send_fut = async {
-        let resp = client.request(req).await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        // Drain body so keep-alive connections can be reused cleanly.
-        let _ = resp.into_body().collect().await;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(format!("collector returned HTTP {status}"))
-        }
-    };
-
-    match tokio::time::timeout(config.export_timeout, send_fut).await {
-        Ok(Ok(())) => {
+    match tokio::time::timeout(config.export_timeout, client.send(req)).await {
+        Ok(Ok(resp)) if resp.status.is_success() => {
             stats.spans_exported.fetch_add(count, Ordering::Relaxed);
             stats.batches_exported.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Err(err)) => {
-            warn!(endpoint = %config.endpoint, error = %err, spans = count, "OTLP trace export failed");
+        Ok(Ok(resp)) => {
+            warn!(
+                endpoint = %config.endpoint,
+                status = %resp.status,
+                spans = count,
+                "OTLP trace export failed"
+            );
             stats.export_errors.fetch_add(1, Ordering::Relaxed);
             stats.spans_failed.fetch_add(count, Ordering::Relaxed);
         }
-        Err(_) => {
+        Ok(Err(HttpClientError::Timeout(_))) | Err(_) => {
             warn!(endpoint = %config.endpoint, spans = count, "OTLP trace export timed out");
+            stats.export_errors.fetch_add(1, Ordering::Relaxed);
+            stats.spans_failed.fetch_add(count, Ordering::Relaxed);
+        }
+        Ok(Err(err)) => {
+            warn!(endpoint = %config.endpoint, error = %err, spans = count, "OTLP trace export failed");
             stats.export_errors.fetch_add(1, Ordering::Relaxed);
             stats.spans_failed.fetch_add(count, Ordering::Relaxed);
         }
@@ -498,6 +505,8 @@ mod tests {
     use std::convert::Infallible;
     use std::sync::Mutex as StdMutex;
 
+    use http::Request;
+    use http_body_util::{BodyExt, Full};
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
@@ -671,5 +680,98 @@ mod tests {
         let stats = exporter.stats();
         assert_eq!(stats.spans_enqueued, 2);
         assert_eq!(stats.spans_dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn custom_http_client_exports_relative_ingest_path_and_counts_errors() {
+        use shunt_plugin_sdk::{BoxFuture, HttpResponse};
+
+        type CapturedReqs = Vec<(String, Option<String>, Value)>;
+
+        #[derive(Debug)]
+        struct MockOtlpClient {
+            reqs: Arc<StdMutex<CapturedReqs>>,
+            status: http::StatusCode,
+            delay: Duration,
+        }
+
+        impl HttpClient for MockOtlpClient {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> BoxFuture<'a, Result<HttpResponse, HttpClientError>> {
+                Box::pin(async move {
+                    if !self.delay.is_zero() {
+                        tokio::time::sleep(self.delay).await;
+                    }
+                    let uri = request.uri.to_string();
+                    let auth = request
+                        .headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                    self.reqs.lock().unwrap().push((uri, auth, body));
+                    Ok(HttpResponse {
+                        status: self.status,
+                        headers: http::HeaderMap::new(),
+                        body: Bytes::from_static(b"{}"),
+                    })
+                })
+            }
+        }
+
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let ok_client = Arc::new(MockOtlpClient {
+            reqs: Arc::clone(&captured),
+            status: http::StatusCode::ACCEPTED,
+            delay: Duration::ZERO,
+        });
+
+        let exporter = OtlpHttpExporter::new(OtlpExporterConfig {
+            endpoint: "/ingest/v1/traces".to_owned(),
+            service_name: "shunt-cp".to_owned(),
+            headers: BTreeMap::from([("Authorization".to_owned(), "Bearer custom-hdr".to_owned())]),
+            queue_capacity: 8,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(25),
+            export_timeout: Duration::from_millis(500),
+            ..Default::default()
+        })
+        .with_http_client(ok_client);
+
+        assert!(exporter.emit_span(sample_span("relative-span")));
+        exporter.flush(Duration::from_secs(1)).await;
+
+        let stats = exporter.stats();
+        assert_eq!(stats.spans_exported, 1);
+        assert_eq!(stats.export_errors, 0);
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].0, "/ingest/v1/traces");
+            assert_eq!(reqs[0].1.as_deref(), Some("Bearer custom-hdr"));
+        }
+
+        // Timeout / error accounting
+        let slow_client = Arc::new(MockOtlpClient {
+            reqs: Arc::new(StdMutex::new(Vec::new())),
+            status: http::StatusCode::OK,
+            delay: Duration::from_millis(250),
+        });
+        let slow_exporter = OtlpHttpExporter::new(OtlpExporterConfig {
+            endpoint: "/ingest/v1/traces".to_owned(),
+            queue_capacity: 8,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(25),
+            export_timeout: Duration::from_millis(40),
+            ..Default::default()
+        })
+        .with_http_client(slow_client);
+        assert!(slow_exporter.emit_span(sample_span("timeout-span")));
+        slow_exporter.flush(Duration::from_secs(1)).await;
+        let slow_stats = slow_exporter.stats();
+        assert_eq!(slow_stats.export_errors, 1);
+        assert_eq!(slow_stats.spans_failed, 1);
     }
 }

@@ -859,16 +859,16 @@ impl GatewayConfig {
                 }
                 Some(raw_ep) if !raw_ep.starts_with("env:") => match raw_ep.parse::<http::Uri>() {
                     Ok(uri) => {
-                        let scheme = uri.scheme_str().unwrap_or("");
-                        if scheme != "http" && scheme != "https" {
-                            errors.push(format!(
-                                "telemetry.endpoint: `{raw_ep}` must use http:// or https://"
-                            ));
-                        }
-                        if uri.authority().is_none() {
-                            errors.push(format!(
-                                "telemetry.endpoint: `{raw_ep}` is missing host/authority"
-                            ));
+                        if !is_valid_telemetry_endpoint(&uri) {
+                            if uri.scheme().is_some() && uri.authority().is_none() {
+                                errors.push(format!(
+                                    "telemetry.endpoint: `{raw_ep}` is missing host/authority"
+                                ));
+                            } else {
+                                errors.push(format!(
+                                    "telemetry.endpoint: `{raw_ep}` must use http://, https://, or a relative /ingest/v1/... or /cp/v1/... path"
+                                ));
+                            }
                         }
                     }
                     Err(e) => {
@@ -1292,6 +1292,26 @@ fn validate_mirrors(
             }
         }
     }
+}
+
+pub(crate) fn has_dot_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+    })
+}
+
+pub(crate) fn is_valid_telemetry_endpoint(uri: &http::Uri) -> bool {
+    let scheme = uri.scheme_str().unwrap_or("");
+    if (scheme == "http" || scheme == "https") && uri.authority().is_some() {
+        return true;
+    }
+    uri.scheme().is_none()
+        && uri.authority().is_none()
+        && (uri.path().starts_with("/ingest/v1/") || uri.path().starts_with("/cp/v1/"))
+        && !has_dot_dot_segment(uri.path())
 }
 
 /// Recursively redacts secret-looking fields in plugin configuration JSON for `GET /snapshot`.

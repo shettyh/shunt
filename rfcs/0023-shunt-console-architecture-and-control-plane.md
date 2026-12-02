@@ -37,7 +37,7 @@ Shunt's core data plane (`shunt`) intentionally stays a ~20 MB stateless binary 
 - **Embedding write/CRUD UI inside `shunt --ui`:** Layer 1 (`--ui`) remains strictly read-only and zero-DB.
 - **Mandatory external message brokers (Kafka/NATS/Redis):** `shunt-console` achieves HA delta fanout using an append-only SQL `control_events` table (+ PostgreSQL `LISTEN/NOTIFY`). Redis (`DistributedStore`) remains strictly opt-in for cross-node rate-limit/spend counters.
 - **Two-way Git ↔ DB sync in v1:** `shunt-console` is DB-authoritative first; declarative GitOps is layered cleanly via `Export shunt.toml`, OpenAPI SDKs, and a Terraform provider targeting the REST API.
-- **Replacing dedicated APM/log warehouses at petabyte scale:** Embedded SQLite/Postgres handles rollups and recent trace/audit retention; massive historical retention delegates to optional ClickHouse or upstream OTLP forwarding ([RFC 0027](./0027-shunt-console-observability-and-audit.md)).
+- **Replacing dedicated APM/log warehouses at petabyte scale:** Embedded SQLite/Postgres handles rollups and recent trace/audit retention; massive historical retention delegates to optional ClickHouse or upstream OTLP forwarding (deferred to Future Work in [RFC 0027](./0027-shunt-console-observability-and-audit.md)).
 
 ## 4. Design
 

@@ -13,7 +13,11 @@ use shunt_config::{
     NodeHeartbeatRequest, NodeRegisterRequest, NodeRegisterResponse, StateDeltaEvent,
     StateFullSyncEvent, TopologyRevisionEvent,
 };
-use shunt_console_core::{ClusterBusEvent, ConsoleError, resolve_target_revision};
+use shunt_console_core::{
+    ClusterBusEvent, ConsoleError, CreateMcpApprovalRpcInput, McpApprovalConsumeResponse,
+    McpApprovalRpcResponse, McpCatalogReportRequest, McpCatalogReportResponse,
+    resolve_target_revision,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -93,9 +97,13 @@ pub async fn watch_topology(
             && let Some(target_rev) = resolve_target_revision(&cls.ring_assignments, &node.labels)
             && let Ok(rev) = store.get_revision(&cluster_id, target_rev).await
         {
+            let delivery_digest = store
+                .get_revision_delivery_digest(&cluster_id, &cls.org_id, target_rev)
+                .await
+                .unwrap_or_else(|_| rev.digest.clone());
             let ev = TopologyRevisionEvent {
                 revision: rev.revision,
-                digest: rev.digest.clone(),
+                digest: delivery_digest.clone(),
                 url: format!(
                     "/cp/v1/clusters/{cluster_slug_owned}/topology/revisions/{target_rev}"
                 ),
@@ -104,7 +112,7 @@ pub async fn watch_topology(
                 let _ = tx
                     .send(Ok(Event::default().event("revision").data(json)))
                     .await;
-                last_sent = Some((rev.revision, rev.digest));
+                last_sent = Some((rev.revision, delivery_digest));
             }
         }
 
@@ -131,13 +139,17 @@ pub async fn watch_topology(
                     let Ok(rev) = store.get_revision(&cluster_id, target_rev).await else {
                         continue;
                     };
-                    let pair = (rev.revision, rev.digest.clone());
+                    let delivery_digest = store
+                        .get_revision_delivery_digest(&cluster_id, &cls.org_id, target_rev)
+                        .await
+                        .unwrap_or_else(|_| rev.digest.clone());
+                    let pair = (rev.revision, delivery_digest.clone());
                     if last_sent.as_ref() == Some(&pair) {
                         continue;
                     }
                     let ev = TopologyRevisionEvent {
                         revision: rev.revision,
-                        digest: rev.digest.clone(),
+                        digest: delivery_digest,
                         url: format!(
                             "/cp/v1/clusters/{cluster_slug_owned}/topology/revisions/{target_rev}"
                         ),
@@ -163,20 +175,26 @@ pub async fn watch_topology(
                             resolve_target_revision(&cls.ring_assignments, &node.labels)
                         && let Ok(rev) = store.get_revision(&cluster_id, target_rev).await
                     {
+                        let delivery_digest = store
+                            .get_revision_delivery_digest(&cluster_id, &cls.org_id, target_rev)
+                            .await
+                            .unwrap_or_else(|_| rev.digest.clone());
                         let ev = TopologyRevisionEvent {
                             revision: rev.revision,
-                            digest: rev.digest.clone(),
+                            digest: delivery_digest.clone(),
                             url: format!(
                                 "/cp/v1/clusters/{cluster_slug_owned}/topology/revisions/{target_rev}"
                             ),
                         };
-                        if let Ok(json) = serde_json::to_string(&ev)
-                            && tx
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            if tx
                                 .send(Ok(Event::default().event("revision").data(json)))
                                 .await
                                 .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
+                            last_sent = Some((rev.revision, delivery_digest));
                         }
                     }
                 }
@@ -486,4 +504,71 @@ pub async fn node_heartbeat(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /cp/v1/nodes/{node_id}/mcp-catalog` — Channel 3 hash-deduplicated MCP schema discovery report.
+pub async fn report_mcp_catalog(
+    State(state): State<AppState>,
+    auth: AuthNode,
+    Path(node_id): Path<String>,
+    Json(req): Json<McpCatalogReportRequest>,
+) -> Result<Json<McpCatalogReportResponse>, ApiError> {
+    if auth.node_id != node_id {
+        return Err(ApiError(ConsoleError::Forbidden(
+            "node token does not match node_id path".to_owned(),
+        )));
+    }
+    let resp = state
+        .store
+        .ingest_node_mcp_catalog(&node_id, &auth.cluster_id, req)
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /cp/v1/mcp/approvals` — Channel 3 Human-in-the-Loop approval RPC (`async` and `hold_wait`).
+pub async fn request_mcp_approval(
+    State(state): State<AppState>,
+    auth: AuthNode,
+    Json(req): Json<CreateMcpApprovalRpcInput>,
+) -> Result<(StatusCode, Json<McpApprovalRpcResponse>), ApiError> {
+    if req.mode.trim() == "hold_wait" {
+        let resp = state
+            .store
+            .hold_wait_mcp_approval(&auth.cluster_id, &auth.node_id, req)
+            .await?;
+        return Ok((StatusCode::OK, Json(resp)));
+    }
+
+    let (rec, created) = state
+        .store
+        .request_or_reuse_mcp_approval(&auth.cluster_id, &auth.node_id, req)
+        .await?;
+    let status_code = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status_code,
+        Json(McpApprovalRpcResponse {
+            id: rec.id,
+            status: rec.status,
+            scope: rec.grant_scope,
+            rationale: rec.rationale,
+            expires_at: rec.expires_epoch,
+        }),
+    ))
+}
+
+/// `POST /cp/v1/mcp/approvals/{id}/consume` — Channel 3 atomic single-use grant consumption.
+pub async fn consume_mcp_approval(
+    State(state): State<AppState>,
+    auth: AuthNode,
+    Path(approval_id): Path<String>,
+) -> Result<Json<McpApprovalConsumeResponse>, ApiError> {
+    let resp = state
+        .store
+        .consume_mcp_approval(&auth.cluster_id, &auth.node_id, &approval_id)
+        .await?;
+    Ok(Json(resp))
 }

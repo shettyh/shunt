@@ -26,8 +26,11 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use shunt_engine::{CoreHttpClient, CoreHttpClientConfig};
-use shunt_plugin_sdk::{HttpClient, HttpRequest, SyncedDelta, SyncedDeltaOp, SyncedTableRegistry};
-use tokio::sync::watch;
+use shunt_plugin_sdk::{
+    BoxFuture, HttpClient, HttpClientError, HttpRequest, HttpResponse, SyncedDelta, SyncedDeltaOp,
+    SyncedTableRegistry,
+};
+use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
 
 use crate::error::ConfigError;
@@ -215,7 +218,8 @@ struct ActiveCredentials {
 pub struct ControlPlaneConfigProvider {
     config: ControlPlaneClientConfig,
     http: Arc<CoreHttpClient>,
-    credentials: RwLock<Option<ActiveCredentials>>,
+    general_http: Arc<CoreHttpClient>,
+    credentials: Arc<RwLock<Option<ActiveCredentials>>>,
     current: ArcSwap<LoadedConfig>,
     active_revision: AtomicU64,
     last_reload_error: RwLock<Option<String>>,
@@ -241,6 +245,10 @@ impl ControlPlaneConfigProvider {
         })
         .map_err(|e| ConfigError::ControlPlane(format!("HTTP client init failed: {e}")))?;
 
+        let general_http = CoreHttpClient::new_default().map_err(|e| {
+            ConfigError::ControlPlane(format!("general HTTP client init failed: {e}"))
+        })?;
+
         for ns in &config.namespaces {
             let _ = synced_tables.get_or_create(ns);
         }
@@ -249,7 +257,8 @@ impl ControlPlaneConfigProvider {
         Ok(Self {
             config,
             http: Arc::new(http),
-            credentials: RwLock::new(None),
+            general_http: Arc::new(general_http),
+            credentials: Arc::new(RwLock::new(None)),
             current: ArcSwap::from_pointee(standby),
             active_revision: AtomicU64::new(0),
             last_reload_error: RwLock::new(None),
@@ -260,6 +269,19 @@ impl ControlPlaneConfigProvider {
     /// Returns the attached [`SyncedTableRegistry`].
     pub fn synced_tables(&self) -> &Arc<SyncedTableRegistry> {
         &self.synced_tables
+    }
+
+    /// Returns an [`HttpClient`] that routes relative `/cp/v1/...` and `/ingest/v1/...`
+    /// requests to `shunt-console` (resolving `{node_id}` / `__node_id__`, attaching
+    /// `Authorization: Bearer <node_token>`, and honoring control-plane TLS settings),
+    /// while forwarding all other URLs through a standard general-purpose HTTP client.
+    pub fn http_client(&self) -> Arc<dyn HttpClient> {
+        Arc::new(ControlPlaneHttpClient {
+            base_url: self.base_url().to_owned(),
+            cp_http: Arc::clone(&self.http),
+            general_http: Arc::clone(&self.general_http),
+            credentials: Arc::clone(&self.credentials),
+        })
     }
 
     /// Returns the currently active topology revision number (`0` when in standby).
@@ -681,6 +703,86 @@ impl ConfigProvider for ControlPlaneConfigProvider {
     }
 }
 
+#[derive(Debug)]
+struct ControlPlaneHttpClient {
+    base_url: String,
+    cp_http: Arc<CoreHttpClient>,
+    general_http: Arc<CoreHttpClient>,
+    credentials: Arc<RwLock<Option<ActiveCredentials>>>,
+}
+
+impl HttpClient for ControlPlaneHttpClient {
+    fn send<'a>(
+        &'a self,
+        mut request: HttpRequest,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpClientError>> {
+        let path = request.uri.path();
+        let is_cp_or_ingest_prefix = request.uri.scheme().is_none()
+            && request.uri.authority().is_none()
+            && (path.starts_with("/cp/v1/") || path.starts_with("/ingest/v1/"));
+
+        if is_cp_or_ingest_prefix && crate::ir::has_dot_dot_segment(path) {
+            return Box::pin(async move {
+                Err(HttpClientError::InvalidUri(format!(
+                    "control-plane/ingest relative path `{}` must not contain `..` segments",
+                    request.uri.path()
+                )))
+            });
+        }
+
+        if !is_cp_or_ingest_prefix {
+            return Box::pin(async move { self.general_http.send(request).await });
+        }
+
+        let creds = {
+            self.credentials
+                .read()
+                .expect("credentials lock poisoned")
+                .clone()
+        };
+
+        Box::pin(async move {
+            let Some(creds) = creds else {
+                return Err(HttpClientError::Transport(
+                    "control-plane node is not enrolled yet".to_owned(),
+                ));
+            };
+
+            let encoded_node_id = url_encode_segment(&creds.node_id);
+            let raw_pq = request
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or_else(|| request.uri.path());
+            let resolved_pq = raw_pq
+                .replace("__node_id__", &encoded_node_id)
+                .replace("%7Bnode_id%7D", &encoded_node_id);
+            let resolved_path = resolved_pq.split('?').next().unwrap_or(&resolved_pq);
+            if crate::ir::has_dot_dot_segment(resolved_path) {
+                return Err(HttpClientError::InvalidUri(format!(
+                    "resolved control-plane/ingest path `{resolved_path}` must not contain `..` segments"
+                )));
+            }
+            let full_url = format!("{}{}", self.base_url, resolved_pq);
+            request.uri = full_url.parse::<Uri>().map_err(|e| {
+                HttpClientError::InvalidUri(format!("invalid control-plane URI `{full_url}`: {e}"))
+            })?;
+
+            if !request.headers.contains_key(header::AUTHORIZATION) {
+                let auth_val = HeaderValue::from_str(&format!("Bearer {}", creds.node_token))
+                    .map_err(|e| {
+                        HttpClientError::Transport(format!(
+                            "invalid control-plane bearer token header: {e}"
+                        ))
+                    })?;
+                request.headers.insert(header::AUTHORIZATION, auth_val);
+            }
+
+            self.cp_http.send(request).await
+        })
+    }
+}
+
 // =============================================================================
 // Background Control-Plane Sync Loops (Channel 1, Channel 2, Heartbeats)
 // =============================================================================
@@ -710,20 +812,24 @@ pub fn start_control_plane_sync(
     status_provider: Option<HeartbeatStatusProvider>,
 ) -> ControlPlaneSyncHandle {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let hb_notify = Arc::new(Notify::new());
 
     let t1 = tokio::spawn(run_topology_watch_loop(
         Arc::clone(&provider),
         Arc::clone(&controller),
+        Arc::clone(&hb_notify),
         shutdown_rx.clone(),
     ));
     let t2 = tokio::spawn(run_state_sync_loop(
         Arc::clone(&provider),
+        Arc::clone(&hb_notify),
         shutdown_rx.clone(),
     ));
     let t3 = tokio::spawn(run_heartbeat_loop(
         provider,
         controller,
         status_provider,
+        hb_notify,
         shutdown_rx,
     ));
 
@@ -771,6 +877,7 @@ async fn ensure_enrolled(provider: &ControlPlaneConfigProvider) -> Option<Active
 async fn run_topology_watch_loop(
     provider: Arc<ControlPlaneConfigProvider>,
     controller: Arc<ReloadController>,
+    hb_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_millis(250);
@@ -826,7 +933,13 @@ async fn run_topology_watch_loop(
                                     if let Ok(data) = f.into_data() {
                                         for ev in parser.push(&data) {
                                             if ev.event.as_deref() == Some("revision") {
-                                                handle_topology_event(&provider, &controller, &ev.data).await;
+                                                handle_topology_event(
+                                                    &provider,
+                                                    &controller,
+                                                    &hb_notify,
+                                                    &ev.data,
+                                                )
+                                                .await;
                                             }
                                         }
                                     }
@@ -862,6 +975,7 @@ async fn run_topology_watch_loop(
 async fn handle_topology_event(
     provider: &ControlPlaneConfigProvider,
     controller: &ReloadController,
+    hb_notify: &Notify,
     data: &str,
 ) {
     let ev: TopologyRevisionEvent = match serde_json::from_str(data) {
@@ -885,6 +999,7 @@ async fn handle_topology_event(
         Ok(Some(rev)) => match controller.reload() {
             Ok(inspect) => {
                 provider.set_reload_error(None);
+                hb_notify.notify_one();
                 info!(
                     revision = rev,
                     snapshot_version = inspect.version,
@@ -896,6 +1011,7 @@ async fn handle_topology_event(
                 let msg = err.to_string();
                 warn!(revision = rev, error = %msg, "Channel 1 snapshot reload failed; retaining previous snapshot");
                 provider.set_reload_error(Some(msg));
+                hb_notify.notify_one();
             }
         },
         Ok(None) => {}
@@ -903,12 +1019,14 @@ async fn handle_topology_event(
             let msg = err.to_string();
             warn!(revision = ev.revision, error = %msg, "failed to fetch Channel 1 revision bundle");
             provider.set_reload_error(Some(msg));
+            hb_notify.notify_one();
         }
     }
 }
 
 async fn run_state_sync_loop(
     provider: Arc<ControlPlaneConfigProvider>,
+    hb_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_millis(250);
@@ -997,6 +1115,7 @@ async fn run_state_sync_loop(
                                                     if let Ok(fs) = serde_json::from_str::<StateFullSyncEvent>(&ev.data) {
                                                         provider.synced_tables.replace_full_json(&fs.ns, fs.seq, fs.entries);
                                                         provider.checkpoint_state_namespace(&fs.ns);
+                                                        hb_notify.notify_one();
                                                     }
                                                 }
                                                 Some("delta") => {
@@ -1013,6 +1132,7 @@ async fn run_state_sync_loop(
                                                             op,
                                                         }) {
                                                             provider.checkpoint_state_namespace(&ns);
+                                                            hb_notify.notify_one();
                                                         }
                                                     }
                                                 }
@@ -1053,12 +1173,19 @@ async fn run_heartbeat_loop(
     provider: Arc<ControlPlaneConfigProvider>,
     controller: Arc<ReloadController>,
     status_provider: Option<HeartbeatStatusProvider>,
+    hb_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    // Send an initial heartbeat shortly after startup so Fleet UI marks the node Synced quickly.
+    // Send an initial heartbeat shortly after startup so Fleet UI marks the node Synced quickly,
+    // and wake immediately on Channel 1 reload or Channel 2 state convergence.
     let mut initial_delay = Duration::from_millis(200);
     loop {
-        if wait_or_shutdown(&mut shutdown, initial_delay).await {
+        let (should_stop, was_notified) =
+            wait_or_notify_or_shutdown(&mut shutdown, &hb_notify, initial_delay).await;
+        if should_stop {
+            break;
+        }
+        if was_notified && wait_or_shutdown(&mut shutdown, Duration::from_millis(30)).await {
             break;
         }
 
@@ -1069,39 +1196,22 @@ async fn run_heartbeat_loop(
         initial_delay = creds.heartbeat_interval.max(Duration::from_secs(1));
 
         let snap = controller.current_snapshot();
-        let upstreams_json: Vec<serde_json::Value> = snap
-            .upstream_health_reports()
-            .into_iter()
-            .map(|r| {
-                let total = r.endpoints.len();
-                let healthy = r.endpoints.iter().filter(|e| e.healthy).count();
-                let avg_probe_ms = {
-                    let mut sum_us = 0u64;
-                    let mut count = 0u64;
-                    for ep in &r.endpoints {
-                        if ep.last_probe_latency_us > 0 {
-                            sum_us += ep.last_probe_latency_us;
-                            count += 1;
-                        }
-                    }
-                    if count > 0 {
-                        Some((sum_us as f64 / count as f64) / 1000.0)
-                    } else {
-                        None
-                    }
-                };
-                serde_json::json!({
-                    "id": r.name,
-                    "healthy_endpoints": healthy,
-                    "total_endpoints": total,
-                    "active_probe_ms": avg_probe_ms,
-                })
-            })
-            .collect();
+        let upstreams_json = build_heartbeat_upstreams_json(&snap);
         let extensions = status_provider
             .as_ref()
             .map(|cb| cb())
             .unwrap_or_else(|| serde_json::json!({}));
+
+        let mut status_json = serde_json::json!({
+            "upstreams": upstreams_json,
+            "extensions": extensions,
+        });
+        if let Some(listen) = status_json["extensions"].get("listen").cloned() {
+            status_json["listen"] = listen;
+        }
+        if let Some(http_url) = status_json["extensions"].get("http_url").cloned() {
+            status_json["http_url"] = http_url;
+        }
 
         let payload = NodeHeartbeatRequest {
             node_id: creds.node_id.clone(),
@@ -1111,10 +1221,7 @@ async fn run_heartbeat_loop(
             active_digest: provider.active_digest(),
             last_reload_error: provider.last_reload_error(),
             synced_seqs: provider.synced_tables.cursors(),
-            status: serde_json::json!({
-                "upstreams": upstreams_json,
-                "extensions": extensions,
-            }),
+            status: status_json,
         };
 
         let url = format!(
@@ -1139,6 +1246,71 @@ async fn run_heartbeat_loop(
                 debug!(error = %err, "control-plane heartbeat failed");
             }
         }
+    }
+}
+
+pub(crate) fn build_heartbeat_upstreams_json(
+    snapshot: &shunt_engine::GatewaySnapshot,
+) -> Vec<serde_json::Value> {
+    snapshot
+        .upstream_health_reports()
+        .into_iter()
+        .map(|r| {
+            let total = r.endpoints.len();
+            let healthy = r.endpoints.iter().filter(|e| e.healthy).count();
+            let avg_probe_ms = {
+                let mut sum_us = 0u64;
+                let mut count = 0u64;
+                for ep in &r.endpoints {
+                    if ep.last_probe_latency_us > 0 {
+                        sum_us += ep.last_probe_latency_us;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    Some((sum_us as f64 / count as f64) / 1000.0)
+                } else {
+                    None
+                }
+            };
+            let endpoints_json: Vec<serde_json::Value> = r
+                .endpoints
+                .iter()
+                .map(|ep| {
+                    serde_json::json!({
+                        "url": ep.url,
+                        "weight": ep.weight,
+                        "healthy": ep.healthy,
+                        "active_healthy": ep.active_healthy,
+                        "passive_healthy": ep.passive_healthy,
+                        "passive_failures": ep.passive_failures,
+                        "last_probe_latency_us": ep.last_probe_latency_us,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": r.name,
+                "healthy_endpoints": healthy,
+                "total_endpoints": total,
+                "active_probe_ms": avg_probe_ms,
+                "endpoints": endpoints_json,
+            })
+        })
+        .collect()
+}
+
+async fn wait_or_notify_or_shutdown(
+    shutdown: &mut watch::Receiver<bool>,
+    notify: &Notify,
+    dur: Duration,
+) -> (bool, bool) {
+    if *shutdown.borrow() {
+        return (true, false);
+    }
+    tokio::select! {
+        _ = shutdown.changed() => (*shutdown.borrow(), false),
+        _ = notify.notified() => (false, true),
+        _ = tokio::time::sleep(dur) => (false, false),
     }
 }
 
@@ -1637,5 +1809,477 @@ mod tests {
         assert_eq!(labels.get("region").map(String::as_str), Some("us-east-1"));
         assert!(parse_node_labels("broken").is_err());
         assert!(parse_node_labels("key=").is_err());
+    }
+
+    #[test]
+    fn heartbeat_upstreams_json_preserves_summary_and_includes_endpoint_telemetry() {
+        use shunt_engine::{RuntimeRegistry, SnapshotBuilder, UpstreamConfig, UpstreamEndpoint};
+
+        let mut up_cfg = UpstreamConfig::with_endpoints(
+            "api_pool",
+            vec![
+                UpstreamEndpoint::with_weight("http://10.0.0.1:8080", 3),
+                UpstreamEndpoint::with_weight("http://10.0.0.2:8080", 1),
+            ],
+        );
+        up_cfg.unhealthy_threshold = 1;
+
+        let runtime = RuntimeRegistry::new();
+        let snap = SnapshotBuilder::new(1)
+            .upstream(up_cfg)
+            .build(&runtime, true)
+            .unwrap();
+
+        let pool = snap.upstream("api_pool").unwrap();
+        pool.endpoints()[0].record_active_probe(true, 2_500, 2, 1);
+        pool.endpoints()[1].record_active_probe(true, 1_500, 2, 1);
+        pool.record_failure(1);
+
+        let upstreams_json = build_heartbeat_upstreams_json(&snap);
+        assert_eq!(upstreams_json.len(), 1);
+        let item = &upstreams_json[0];
+        assert_eq!(item["id"], "api_pool");
+        assert_eq!(item["healthy_endpoints"], 1);
+        assert_eq!(item["total_endpoints"], 2);
+        assert_eq!(item["active_probe_ms"], 2.0);
+
+        let endpoints = item["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 2);
+
+        assert_eq!(endpoints[0]["url"], "http://10.0.0.1:8080");
+        assert_eq!(endpoints[0]["weight"], 3);
+        assert_eq!(endpoints[0]["healthy"], true);
+        assert_eq!(endpoints[0]["active_healthy"], true);
+        assert_eq!(endpoints[0]["passive_healthy"], true);
+        assert_eq!(endpoints[0]["passive_failures"], 0);
+        assert_eq!(endpoints[0]["last_probe_latency_us"], 2_500);
+
+        assert_eq!(endpoints[1]["url"], "http://10.0.0.2:8080");
+        assert_eq!(endpoints[1]["weight"], 1);
+        assert_eq!(endpoints[1]["healthy"], false);
+        assert_eq!(endpoints[1]["active_healthy"], true);
+        assert_eq!(endpoints[1]["passive_healthy"], false);
+        assert_eq!(endpoints[1]["passive_failures"], 1);
+        assert_eq!(endpoints[1]["last_probe_latency_us"], 1_500);
+    }
+
+    async fn spawn_capture_http_server() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<(String, Vec<(String, String)>)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                            let mut lines = head.split("\r\n");
+                            let req_line = lines.next().unwrap_or_default().to_owned();
+                            let mut headers = Vec::new();
+                            let mut content_len = 0usize;
+                            for line in lines {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    let kl = k.trim().to_ascii_lowercase();
+                                    let vt = v.trim().to_owned();
+                                    if kl == "content-length" {
+                                        content_len = vt.parse().unwrap_or(0);
+                                    }
+                                    headers.push((kl, vt));
+                                }
+                            }
+                            let body_start = pos + 4;
+                            while buf.len() < body_start + content_len {
+                                let Ok(m) = sock.read(&mut tmp).await else {
+                                    return;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..m]);
+                            }
+                            let _ = tx.send((req_line, headers));
+                            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                            let _ = sock.write_all(resp).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, rx, handle)
+    }
+
+    #[tokio::test]
+    async fn control_plane_http_client_handles_enrollment_substitution_and_isolation() {
+        let (cp_addr, mut cp_rx, cp_task) = spawn_capture_http_server().await;
+        let (ext_addr, mut ext_rx, ext_task) = spawn_capture_http_server().await;
+
+        let cfg = ControlPlaneClientConfig {
+            base_url: format!("http://{cp_addr}"),
+            cluster: "prod".to_owned(),
+            token: "bootstrap-tok".to_owned(),
+            node_name: Some("node-test".to_owned()),
+            shunt_version: "0.1.0".to_owned(),
+            labels: BTreeMap::new(),
+            request_timeout: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(10),
+            standby_listen: "127.0.0.1:0".to_owned(),
+            ..ControlPlaneClientConfig::default()
+        };
+        let provider =
+            ControlPlaneConfigProvider::new(cfg, Arc::new(SyncedTableRegistry::new())).unwrap();
+        let client = provider.http_client();
+
+        // 1. Before enrollment, relative /cp/v1/ calls fail closed without hitting the network.
+        let un_enrolled_err = client
+            .send(HttpRequest::post(Uri::from_static(
+                "/cp/v1/nodes/__node_id__/mcp-catalog",
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(un_enrolled_err, HttpClientError::Transport(ref m) if m.contains("not enrolled")),
+            "expected not enrolled error, got {un_enrolled_err:?}"
+        );
+
+        // 2. External absolute URLs succeed even before enrollment and never attach node_token.
+        let ext_uri: Uri = format!("http://{ext_addr}/webhook").parse().unwrap();
+        let ext_resp = client.send(HttpRequest::post(ext_uri)).await.unwrap();
+        assert_eq!(ext_resp.status, StatusCode::OK);
+        let (ext_line, ext_hdrs) = ext_rx.recv().await.unwrap();
+        assert!(ext_line.starts_with("POST /webhook "));
+        assert!(
+            !ext_hdrs.iter().any(|(k, _)| k == "authorization"),
+            "external URL must not receive node_token: {ext_hdrs:?}"
+        );
+
+        // 3. Populate credentials dynamically (simulating async ensure_enrolled after LKG boot).
+        *provider.credentials.write().expect("lock") = Some(ActiveCredentials {
+            node_id: "node/special 1".to_owned(),
+            node_token: "node-secret-xyz".to_owned(),
+            public_key_b64: None,
+            heartbeat_interval: Duration::from_secs(10),
+        });
+
+        // 4. Both `__node_id__` and `%7Bnode_id%7D` in path/query resolve to URL-encoded node_id
+        //    and attach Authorization: Bearer <node_token>.
+        let resp1 = client
+            .send(HttpRequest::post(Uri::from_static(
+                "/cp/v1/nodes/__node_id__/mcp-catalog?src=__node_id__",
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp1.status, StatusCode::OK);
+        let (line1, hdrs1) = cp_rx.recv().await.unwrap();
+        assert!(
+            line1.starts_with(
+                "POST /cp/v1/nodes/node%2Fspecial%201/mcp-catalog?src=node%2Fspecial%201 "
+            ),
+            "unexpected request line: {line1}"
+        );
+        assert!(
+            hdrs1
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer node-secret-xyz"),
+            "missing node_token authorization header: {hdrs1:?}"
+        );
+
+        let resp2 = client
+            .send(HttpRequest::post(Uri::from_static(
+                "/cp/v1/nodes/%7Bnode_id%7D/mcp-catalog",
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp2.status, StatusCode::OK);
+        let (line2, _) = cp_rx.recv().await.unwrap();
+        assert!(
+            line2.starts_with("POST /cp/v1/nodes/node%2Fspecial%201/mcp-catalog "),
+            "unexpected encoded node_id request line: {line2}"
+        );
+
+        let resp3 = client
+            .send(HttpRequest::post(Uri::from_static(
+                "/ingest/v1/audit?node=__node_id__",
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp3.status, StatusCode::OK);
+        let (line3, hdrs3) = cp_rx.recv().await.unwrap();
+        assert!(
+            line3.starts_with("POST /ingest/v1/audit?node=node%2Fspecial%201 "),
+            "unexpected ingest request line: {line3}"
+        );
+        assert!(
+            hdrs3
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer node-secret-xyz")
+        );
+
+        // 5. Reject relative /ingest/v1/ and /cp/v1/ paths containing `..` or `%2e%2e` traversal segments.
+        for bad_path in [
+            "/ingest/v1/../api/v1/secrets",
+            "/cp/v1/%2e%2e/api/v1/secrets",
+            "/cp/v1/%2E%2e/api/v1/secrets",
+        ] {
+            let err = client
+                .send(HttpRequest::post(bad_path.parse::<Uri>().unwrap()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, HttpClientError::InvalidUri(_)),
+                "expected InvalidUri for `{bad_path}`, got {err:?}"
+            );
+        }
+
+        cp_task.abort();
+        ext_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relative_ingest_traces_validates_compiles_and_exports_waterfall_via_cp_client() {
+        use http::{Request as HttpReq, Response as HttpResp, StatusCode as HttpStatus};
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::client::legacy::Client;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use serde_json::Value;
+        use shunt_engine::{GatewayServer, RuntimeRegistry};
+        use shunt_plugin_sdk::PluginRegistry;
+        use shunt_plugins::{PrometheusMetrics, register_builtin_plugins};
+        use tokio::net::TcpListener;
+
+        use crate::compiler::SnapshotCompiler;
+        use crate::ir::GatewayConfig;
+        use crate::provider::{ConfigProvider, InlineConfigProvider};
+
+        // 1. Validate relative /ingest/v1/traces and /cp/v1/traces vs invalid /v1/traces
+        let valid_toml = r#"
+[server]
+listen = "127.0.0.1:0"
+[admin]
+enabled = false
+[telemetry]
+enabled = true
+endpoint = "/ingest/v1/traces?node=__node_id__"
+batch_size = 1
+flush_interval_ms = 25
+[[plugins]]
+name = "otel-trace"
+[[upstreams]]
+name = "up"
+endpoints = ["http://127.0.0.1:1"]
+[[routes]]
+id = "r1"
+path_prefix = "/"
+upstream = "up"
+"#;
+        let parsed_ok: GatewayConfig = toml::from_str(valid_toml).unwrap();
+        assert!(parsed_ok.validate().is_ok());
+
+        let bad_toml = valid_toml.replace("/ingest/v1/traces?node=__node_id__", "/v1/traces");
+        let parsed_bad: GatewayConfig = toml::from_str(&bad_toml).unwrap();
+        assert!(parsed_bad.validate().is_err());
+
+        for traversal in [
+            "/ingest/v1/../api/v1/secrets",
+            "/cp/v1/%2e%2e/api/v1/secrets",
+        ] {
+            let trav_toml = valid_toml.replace("/ingest/v1/traces?node=__node_id__", traversal);
+            let parsed_trav: GatewayConfig = toml::from_str(&trav_toml).unwrap();
+            assert!(
+                parsed_trav.validate().is_err(),
+                "expected GatewayConfig::validate to reject `{traversal}`"
+            );
+            let trav_loaded = InlineConfigProvider::from_toml("trav.toml", trav_toml)
+                .load()
+                .unwrap();
+            let trav_compiler = SnapshotCompiler::new(
+                Arc::new(PluginRegistry::new()),
+                Arc::new(RuntimeRegistry::new()),
+            );
+            assert!(
+                trav_compiler.compile(&trav_loaded).is_err(),
+                "expected SnapshotCompiler::compile to reject `{traversal}`"
+            );
+        }
+
+        // 2. Mock upstream echo & mock console ingest endpoint
+        let (ingest_tx, mut ingest_rx) =
+            tokio::sync::mpsc::channel::<(String, Option<String>, Value)>(8);
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = cp_listener.accept().await {
+                let tx = ingest_tx.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: HttpReq<hyper::body::Incoming>| {
+                        let tx = tx.clone();
+                        async move {
+                            let pq = req
+                                .uri()
+                                .path_and_query()
+                                .map(|p| p.as_str().to_owned())
+                                .unwrap_or_default();
+                            let auth = req
+                                .headers()
+                                .get(http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            let _ = tx.send((pq, auth, val)).await;
+                            Ok::<_, std::convert::Infallible>(
+                                HttpResp::builder()
+                                    .status(HttpStatus::ACCEPTED)
+                                    .body(Full::new(bytes::Bytes::from_static(b"{}")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = up_listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: HttpReq<hyper::body::Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            HttpResp::builder()
+                                .status(HttpStatus::OK)
+                                .body(Full::new(bytes::Bytes::from_static(b"ok")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let cp_cfg = ControlPlaneClientConfig {
+            base_url: format!("http://{cp_addr}"),
+            token: "tok".to_owned(),
+            cluster: "default".to_owned(),
+            node_name: Some("node-1".to_owned()),
+            shunt_version: "0.3.0".to_owned(),
+            request_timeout: Duration::from_secs(2),
+            ..ControlPlaneClientConfig::default()
+        };
+        let cp_provider =
+            ControlPlaneConfigProvider::new(cp_cfg, Arc::new(SyncedTableRegistry::new())).unwrap();
+        *cp_provider.credentials.write().expect("lock") = Some(ActiveCredentials {
+            node_id: "node-otlp-1".to_owned(),
+            node_token: "node-tok-999".to_owned(),
+            public_key_b64: None,
+            heartbeat_interval: Duration::from_secs(10),
+        });
+
+        let mut reg = PluginRegistry::new();
+        register_builtin_plugins(&mut reg, Arc::new(PrometheusMetrics::new()));
+        let runtime = Arc::new(RuntimeRegistry::new().with_http_client(cp_provider.http_client()));
+        let compiler = SnapshotCompiler::new(Arc::new(reg), Arc::clone(&runtime));
+
+        let live_toml = format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+[admin]
+enabled = false
+[telemetry]
+enabled = true
+endpoint = "/ingest/v1/traces?node=__node_id__"
+batch_size = 1
+flush_interval_ms = 25
+[[plugins]]
+name = "otel-trace"
+[[plugins]]
+name = "request-id"
+[[upstreams]]
+name = "up"
+endpoints = ["http://{up_addr}"]
+[[routes]]
+id = "r1"
+path_prefix = "/"
+upstream = "up"
+"#
+        );
+        let loaded = InlineConfigProvider::from_toml("cp.toml", live_toml)
+            .load()
+            .unwrap();
+        let bundle = compiler.compile(&loaded).unwrap();
+        assert!(runtime.has_active_telemetry());
+
+        let gw = GatewayServer::new(bundle.snapshot)
+            .with_trace_enabled(runtime.has_active_telemetry())
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let gw_addr = gw.local_addr();
+
+        let http_cli: Client<_, Full<bytes::Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
+        let req = HttpReq::builder()
+            .method(http::Method::GET)
+            .uri(format!("http://{gw_addr}/hello"))
+            .header("x-shunt-session-id", "cp-sess-42")
+            .body(Full::new(bytes::Bytes::new()))
+            .unwrap();
+        let resp = http_cli.request(req).await.unwrap();
+        assert_eq!(resp.status(), HttpStatus::OK);
+
+        runtime.flush_telemetry(Duration::from_secs(2)).await;
+
+        let (pq, auth, otlp_json) = tokio::time::timeout(Duration::from_secs(2), ingest_rx.recv())
+            .await
+            .expect("otlp ingest timeout")
+            .expect("otlp payload");
+        assert_eq!(pq, "/ingest/v1/traces?node=node-otlp-1");
+        assert_eq!(auth.as_deref(), Some("Bearer node-tok-999"));
+
+        let span = &otlp_json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        let attrs = span["attributes"].as_array().unwrap();
+        let find_attr = |k: &str| attrs.iter().find(|a| a["key"] == k).map(|a| &a["value"]);
+        assert_eq!(
+            find_attr("shunt.session_id").unwrap()["stringValue"],
+            "cp-sess-42"
+        );
+        assert!(find_attr("shunt.ttfb_us").is_some());
+        assert!(find_attr("shunt.hook_mask").is_some());
+        let hooks_str = find_attr("shunt.hooks").unwrap()["stringValue"]
+            .as_str()
+            .unwrap();
+        let hooks: Value = serde_json::from_str(hooks_str).unwrap();
+        assert!(!hooks.as_array().unwrap().is_empty());
+
+        gw.shutdown().await;
+        cp_task.abort();
+        up_task.abort();
     }
 }

@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "shunt-console-e2e"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "http2"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+toml = "1.2"
+uuid = { version = "1", features = ["v4"] }

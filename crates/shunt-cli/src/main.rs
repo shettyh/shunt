@@ -16,7 +16,7 @@ use shunt_config::{
 };
 use shunt_engine::{DynamicCertResolver, GatewayServer, RuntimeRegistry, TlsListenerConfig};
 use shunt_mcp::{McpMetrics, inspect_mcp_runtime, register_mcp_plugins};
-use shunt_plugin_sdk::{PluginRegistry, SyncedTableRegistry};
+use shunt_plugin_sdk::{HttpClient, PluginRegistry, SyncedTableRegistry};
 use shunt_plugins::{DevWaterfallPlugin, PrometheusMetrics, register_builtin_plugins};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -419,7 +419,10 @@ struct GatewayRegistries {
     mcp_metrics: Arc<McpMetrics>,
 }
 
-fn build_registries(synced_tables: Option<Arc<SyncedTableRegistry>>) -> GatewayRegistries {
+fn build_registries(
+    synced_tables: Option<Arc<SyncedTableRegistry>>,
+    cp_http_client: Option<Arc<dyn HttpClient>>,
+) -> GatewayRegistries {
     let metrics = Arc::new(PrometheusMetrics::new());
     let ai_metrics = Arc::new(AiMetrics::new());
     let mcp_metrics = Arc::new(McpMetrics::new());
@@ -430,6 +433,9 @@ fn build_registries(synced_tables: Option<Arc<SyncedTableRegistry>>) -> GatewayR
     let mut runtime = RuntimeRegistry::new();
     if let Some(st) = synced_tables {
         runtime = runtime.with_synced_tables(st);
+    }
+    if let Some(http_client) = cp_http_client {
+        runtime = runtime.with_http_client(http_client);
     }
     GatewayRegistries {
         plugins: Arc::new(plugin_registry),
@@ -449,7 +455,7 @@ fn run_check(provider: &dyn ConfigProvider) -> ExitCode {
         }
     };
 
-    let regs = build_registries(None);
+    let regs = build_registries(None, None);
     let compiler = SnapshotCompiler::new(regs.plugins, regs.runtime);
     match compiler.compile(&loaded) {
         Ok(bundle) => {
@@ -489,7 +495,7 @@ fn run_verify(
         None => None,
     };
 
-    let regs = build_registries(None);
+    let regs = build_registries(None, None);
     let compiler = SnapshotCompiler::new(regs.plugins, regs.runtime);
     let bundle = match compiler.compile(&loaded) {
         Ok(b) => b,
@@ -705,7 +711,7 @@ async fn run_server(
         metrics,
         ai_metrics,
         mcp_metrics,
-    } = build_registries(synced_tables);
+    } = build_registries(synced_tables, cp_provider.as_ref().map(|p| p.http_client()));
     let mut compiler = SnapshotCompiler::new(plugins, Arc::clone(&runtime));
     if dev_mode {
         compiler = compiler.with_extra_global_plugin(Arc::new(DevWaterfallPlugin::stderr()));
@@ -738,8 +744,9 @@ async fn run_server(
 
     let mut gw = GatewayServer::new(bundle.snapshot)
         .with_drain_timeout(Duration::from_millis(bundle.config.server.drain_timeout_ms))
-        .with_trace_enabled(dev_mode || ui_enabled);
+        .with_trace_enabled(dev_mode || ui_enabled || runtime.has_active_telemetry());
 
+    let has_tls = bundle.cert_store.is_some();
     if let Some(certs) = bundle.cert_store {
         let resolver = Arc::new(DynamicCertResolver::new(certs));
         gw = gw.with_tls(TlsListenerConfig::new(resolver).with_client_auth(bundle.client_auth));
@@ -753,12 +760,15 @@ async fn run_server(
         }
     };
 
-    let controller = Arc::new(ReloadController::new(
-        provider.clone(),
-        Arc::clone(&compiler),
-        server_handle.reloader(),
-        bundle.inspect.clone(),
-    ));
+    let controller = Arc::new(
+        ReloadController::new(
+            provider.clone(),
+            Arc::clone(&compiler),
+            server_handle.reloader(),
+            bundle.inspect.clone(),
+        )
+        .with_pinned_trace_enabled(dev_mode || ui_enabled),
+    );
 
     let admin_handle = if bundle.config.admin.enabled {
         let admin_addr: SocketAddr = match bundle.config.admin.listen.parse() {
@@ -893,8 +903,15 @@ async fn run_server(
         let ai_m = Arc::clone(&ai_metrics);
         let mcp_m = Arc::clone(&mcp_metrics);
         let rt = Arc::clone(&runtime);
+        let bound_listen = server_handle.local_addr().to_string();
+        let bound_host = bound_listen
+            .replace("0.0.0.0:", "127.0.0.1:")
+            .replace("[::]:", "[::1]:");
+        let bound_http_url = format!("{}://{bound_host}", if has_tls { "https" } else { "http" });
         let status_cb = Arc::new(move || {
             serde_json::json!({
+                "listen": bound_listen,
+                "http_url": bound_http_url,
                 "ai": inspect_ai_runtime(&ai_m, rt.state_store(), rt.clock().as_ref()),
                 "mcp": inspect_mcp_runtime(&mcp_m, rt.state_store(), rt.clock().as_ref()),
             })

@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shunt_plugin_sdk::{SyncedTable, SyncedTableSnapshot};
+use tracing::warn;
 
 use crate::types::wildcard_match;
 
@@ -488,14 +492,33 @@ pub fn parse_external_pricing_json(raw: &str) -> Result<HashMap<String, ModelPri
     Ok(out)
 }
 
-/// Compiled model pricing lookup catalog combining inline overrides, an optional external JSON
-/// pricing file, and optional built-in pricing.
-#[derive(Debug, Clone)]
-pub struct PricingCatalog {
-    exact_overrides: HashMap<String, ModelPricing>,
-    wildcard_overrides: Vec<(String, ModelPricing)>,
+fn sort_wildcards(entries: &mut [(String, ModelPricing)]) {
+    // Sort wildcard patterns by descending specificity (longer non-wildcard prefix first),
+    // then lexicographically for deterministic matching.
+    entries.sort_by(|a, b| {
+        let spec_a = a.0.bytes().filter(|&c| c != b'*').count();
+        let spec_b = b.0.bytes().filter(|&c| c != b'*').count();
+        spec_b.cmp(&spec_a).then_with(|| a.0.cmp(&b.0))
+    });
+}
+
+#[derive(Debug)]
+struct PricingCatalogStatic {
+    inline_exact: HashMap<String, ModelPricing>,
+    inline_wildcards: Vec<(String, ModelPricing)>,
+    file_exact: HashMap<String, ModelPricing>,
+    file_wildcards: Vec<(String, ModelPricing)>,
     use_builtin: bool,
     default_pricing: Option<ModelPricing>,
+}
+
+/// Compiled model pricing lookup catalog combining optional Channel 2 synced overrides,
+/// inline overrides, an optional external JSON pricing file, and optional built-in pricing.
+#[derive(Debug, Clone)]
+pub struct PricingCatalog {
+    synced_exact: HashMap<String, ModelPricing>,
+    synced_wildcards: Vec<(String, ModelPricing)>,
+    static_base: Arc<PricingCatalogStatic>,
 }
 
 impl PricingCatalog {
@@ -508,14 +531,17 @@ impl PricingCatalog {
     }
 
     /// Compiles a pricing catalog with optional external JSON pricing file (`pricing_file`).
-    /// Precedence: inline `overrides` > `pricing_file` > built-in table > `default_pricing`.
+    ///
+    /// Precedence: Channel 2 `ai.pricing` exact > Channel 2 `ai.pricing` wildcard >
+    /// inline `overrides` exact > inline `overrides` wildcard > `pricing_file` >
+    /// built-in table > `default_pricing`.
     pub fn new_with_file(
         overrides: HashMap<String, ModelPricing>,
         use_builtin: bool,
         default_pricing: Option<ModelPricing>,
         pricing_file: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut merged = match pricing_file {
+        let file_entries = match pricing_file {
             Some(path) => {
                 let raw = std::fs::read_to_string(path).map_err(|e| {
                     format!("failed to read pricing_file `{}`: {e}", path.display())
@@ -524,38 +550,82 @@ impl PricingCatalog {
             }
             None => HashMap::new(),
         };
-        for (k, v) in overrides {
-            merged.insert(k, v);
-        }
 
-        let mut exact_overrides = HashMap::new();
-        let mut wildcard_overrides = Vec::new();
-        for (pattern, pricing) in merged {
+        let mut file_exact = HashMap::new();
+        let mut file_wildcards = Vec::new();
+        for (pattern, pricing) in file_entries {
             pricing.validate(&pattern)?;
             if pattern.contains('*') {
-                wildcard_overrides.push((pattern, pricing));
+                file_wildcards.push((pattern, pricing));
             } else {
-                exact_overrides.insert(pattern, pricing);
+                file_exact.insert(pattern, pricing);
             }
         }
-        // Sort wildcard patterns by descending specificity (longer non-wildcard prefix first),
-        // then lexicographically for deterministic matching.
-        wildcard_overrides.sort_by(|a, b| {
-            let spec_a = a.0.bytes().filter(|&c| c != b'*').count();
-            let spec_b = b.0.bytes().filter(|&c| c != b'*').count();
-            spec_b.cmp(&spec_a).then_with(|| a.0.cmp(&b.0))
-        });
+        sort_wildcards(&mut file_wildcards);
+
+        let mut inline_exact = HashMap::new();
+        let mut inline_wildcards = Vec::new();
+        for (pattern, pricing) in overrides {
+            pricing.validate(&pattern)?;
+            if pattern.contains('*') {
+                inline_wildcards.push((pattern, pricing));
+            } else {
+                inline_exact.insert(pattern, pricing);
+            }
+        }
+        sort_wildcards(&mut inline_wildcards);
 
         if let Some(dp) = &default_pricing {
             dp.validate("default_pricing")?;
         }
 
         Ok(Self {
-            exact_overrides,
-            wildcard_overrides,
-            use_builtin,
-            default_pricing,
+            synced_exact: HashMap::new(),
+            synced_wildcards: Vec::new(),
+            static_base: Arc::new(PricingCatalogStatic {
+                inline_exact,
+                inline_wildcards,
+                file_exact,
+                file_wildcards,
+                use_builtin,
+                default_pricing,
+            }),
         })
+    }
+
+    /// Returns a new [`PricingCatalog`] sharing the static base while replacing Channel 2 synced overrides.
+    pub fn with_synced_overrides(
+        &self,
+        overrides: HashMap<String, ModelPricing>,
+    ) -> Result<Self, String> {
+        let mut synced_exact = HashMap::new();
+        let mut synced_wildcards = Vec::new();
+        for (pattern, pricing) in overrides {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() {
+                return Err("pricing pattern cannot be empty".to_owned());
+            }
+            pricing.validate(trimmed)?;
+            if trimmed.contains('*') {
+                synced_wildcards.push((trimmed.to_owned(), pricing));
+            } else {
+                synced_exact.insert(trimmed.to_owned(), pricing);
+            }
+        }
+        sort_wildcards(&mut synced_wildcards);
+        Ok(self.with_compiled_synced(synced_exact, synced_wildcards))
+    }
+
+    fn with_compiled_synced(
+        &self,
+        synced_exact: HashMap<String, ModelPricing>,
+        synced_wildcards: Vec<(String, ModelPricing)>,
+    ) -> Self {
+        Self {
+            synced_exact,
+            synced_wildcards,
+            static_base: Arc::clone(&self.static_base),
+        }
     }
 
     /// Looks up pricing for `served_model` first, falling back to `requested_model`.
@@ -568,19 +638,35 @@ impl PricingCatalog {
                     None
                 }
             })
-            .or(self.default_pricing)
+            .or(self.static_base.default_pricing)
     }
 
     fn lookup_single(&self, model: &str) -> Option<ModelPricing> {
-        if let Some(p) = self.exact_overrides.get(model) {
+        if let Some(p) = self.synced_exact.get(model) {
             return Some(*p);
         }
-        for (pat, p) in &self.wildcard_overrides {
+        for (pat, p) in &self.synced_wildcards {
             if wildcard_match(pat, model) {
                 return Some(*p);
             }
         }
-        if self.use_builtin {
+        if let Some(p) = self.static_base.inline_exact.get(model) {
+            return Some(*p);
+        }
+        for (pat, p) in &self.static_base.inline_wildcards {
+            if wildcard_match(pat, model) {
+                return Some(*p);
+            }
+        }
+        if let Some(p) = self.static_base.file_exact.get(model) {
+            return Some(*p);
+        }
+        for (pat, p) in &self.static_base.file_wildcards {
+            if wildcard_match(pat, model) {
+                return Some(*p);
+            }
+        }
+        if self.static_base.use_builtin {
             // Check exact builtin first so `gpt-4o-mini` isn't shadowed by `gpt-4o-*`.
             for &(pat, p) in BUILTIN_PRICING {
                 if !pat.contains('*') && pat == model {
@@ -594,6 +680,114 @@ impl PricingCatalog {
             }
         }
         None
+    }
+}
+
+fn compile_synced_pricing_snapshot(
+    snap: &SyncedTableSnapshot,
+) -> (HashMap<String, ModelPricing>, Vec<(String, ModelPricing)>) {
+    let mut synced_exact = HashMap::new();
+    let mut synced_wildcards = Vec::new();
+    for (raw_key, raw_val) in snap.iter() {
+        let pattern = raw_key.trim();
+        if pattern.is_empty() {
+            warn!(
+                namespace = "ai.pricing",
+                key = %raw_key,
+                "skipping synced pricing entry with empty model pattern"
+            );
+            continue;
+        }
+        let pricing: ModelPricing = match serde_json::from_value((**raw_val).clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(
+                    namespace = "ai.pricing",
+                    pattern = %pattern,
+                    error = %err,
+                    "skipping malformed synced pricing entry"
+                );
+                continue;
+            }
+        };
+        if let Err(err) = pricing.validate(pattern) {
+            warn!(
+                namespace = "ai.pricing",
+                pattern = %pattern,
+                error = %err,
+                "skipping invalid synced pricing entry"
+            );
+            continue;
+        }
+        if pattern.contains('*') {
+            synced_wildcards.push((pattern.to_owned(), pricing));
+        } else {
+            synced_exact.insert(pattern.to_owned(), pricing);
+        }
+    }
+    sort_wildcards(&mut synced_wildcards);
+    (synced_exact, synced_wildcards)
+}
+
+/// Lock-free handle to a [`PricingCatalog`] backed by a static base configuration and
+/// optional live Channel 2 (`ai.pricing`) [`SyncedTable`] delta updates.
+#[derive(Debug, Clone)]
+pub struct SyncedPricingCatalog {
+    base: PricingCatalog,
+    active: Arc<ArcSwap<PricingCatalog>>,
+}
+
+impl SyncedPricingCatalog {
+    /// Creates a static-only [`SyncedPricingCatalog`] with no Channel 2 subscription.
+    pub fn from_static(base: PricingCatalog) -> Self {
+        let active = Arc::new(ArcSwap::from_pointee(base.clone()));
+        Self { base, active }
+    }
+
+    /// Creates a [`SyncedPricingCatalog`], subscribing to `synced_table` if `Some`.
+    pub fn new(base: PricingCatalog, synced_table: Option<&SyncedTable>) -> Self {
+        match synced_table {
+            Some(table) => Self::with_synced_table_observer(base, table, |_| {}),
+            None => Self::from_static(base),
+        }
+    }
+
+    /// Creates a [`SyncedPricingCatalog`] subscribed to `table` and invokes `on_update`
+    /// with each newly compiled [`PricingCatalog`] (including the initial snapshot).
+    pub fn with_synced_table_observer<F>(
+        base: PricingCatalog,
+        table: &SyncedTable,
+        on_update: F,
+    ) -> Self
+    where
+        F: Fn(&PricingCatalog) + Send + Sync + 'static,
+    {
+        let active = Arc::new(ArcSwap::from_pointee(base.clone()));
+        let base_for_cb = base.clone();
+        let active_for_cb = Arc::clone(&active);
+        table.subscribe(Arc::new(move |snap| {
+            let (synced_exact, synced_wildcards) = compile_synced_pricing_snapshot(snap);
+            let next = base_for_cb.with_compiled_synced(synced_exact, synced_wildcards);
+            let arc_next = Arc::new(next);
+            active_for_cb.store(Arc::clone(&arc_next));
+            on_update(&arc_next);
+        }));
+        Self { base, active }
+    }
+
+    /// Returns the static base [`PricingCatalog`] without Channel 2 overrides.
+    pub fn base(&self) -> &PricingCatalog {
+        &self.base
+    }
+
+    /// Loads the current compiled [`PricingCatalog`] snapshot lock-free.
+    pub fn load(&self) -> Arc<PricingCatalog> {
+        self.active.load_full()
+    }
+
+    /// Looks up pricing for `served_model` first, falling back to `requested_model`.
+    pub fn lookup(&self, served_model: &str, requested_model: &str) -> Option<ModelPricing> {
+        self.active.load().lookup(served_model, requested_model)
     }
 }
 
@@ -725,5 +919,242 @@ mod tests {
         assert!((l.long_context_input_per_million_usd.unwrap() - 6.0).abs() < 1e-6);
         assert_eq!(l.max_input_tokens, Some(200_000));
         assert_eq!(l.max_output_tokens, Some(64_000));
+    }
+
+    #[test]
+    fn synced_pricing_catalog_precedence_and_delete() {
+        use shunt_plugin_sdk::{SyncedDeltaOp, SyncedTable};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "shunt_pricing_precedence_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{
+                "file-exact": { "input_per_million_usd": 4.0, "output_per_million_usd": 8.0 },
+                "inline-wild-target": { "input_per_million_usd": 4.5, "output_per_million_usd": 9.0 },
+                "synced-wild-target": { "input_per_million_usd": 5.0, "output_per_million_usd": 10.0 }
+            }"#,
+        )
+        .unwrap();
+
+        let mut inline = HashMap::new();
+        // Static inline wildcard beats file exact (`inline-wild-target`).
+        inline.insert(
+            "inline-wild-*".to_owned(),
+            ModelPricing::new(3.0, 6.0, None),
+        );
+        // Static inline exact (`gpt-4o`) beats builtin, but is beaten by Channel 2 wildcard.
+        inline.insert("gpt-4o".to_owned(), ModelPricing::new(2.0, 4.0, None));
+        inline.insert("inline-exact".to_owned(), ModelPricing::new(2.2, 4.4, None));
+
+        let default_pricing = Some(ModelPricing::new(99.0, 199.0, None));
+        let base =
+            PricingCatalog::new_with_file(inline, true, default_pricing, Some(&tmp)).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let table = SyncedTable::new("ai.pricing");
+        let observer_calls = Arc::new(AtomicUsize::new(0));
+        let obs_clone = Arc::clone(&observer_calls);
+        let synced = SyncedPricingCatalog::with_synced_table_observer(base, &table, move |_| {
+            obs_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(observer_calls.load(Ordering::SeqCst), 1);
+
+        // Before any Channel 2 deltas: inline exact > inline wildcard > file > builtin > default.
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            2.0
+        );
+        assert_eq!(
+            synced
+                .lookup("inline-wild-target", "inline-wild-target")
+                .unwrap()
+                .input_per_million_usd,
+            3.0
+        );
+        assert_eq!(
+            synced
+                .lookup("file-exact", "file-exact")
+                .unwrap()
+                .input_per_million_usd,
+            4.0
+        );
+        assert_eq!(
+            synced
+                .lookup("gpt-4o-mini", "gpt-4o-mini")
+                .unwrap()
+                .input_per_million_usd,
+            0.15
+        );
+        assert_eq!(
+            synced
+                .lookup("unknown-model", "unknown-model")
+                .unwrap()
+                .input_per_million_usd,
+            99.0
+        );
+
+        // Push Channel 2 wildcards + exact:
+        // - `gpt-4*` wildcard (Channel 2) must beat static inline exact `gpt-4o`!
+        // - `gpt-4o*` more-specific wildcard beats `gpt-4*`.
+        // - `gpt-4o` exact (Channel 2) beats `gpt-4o*` wildcard (Channel 2).
+        table.apply_delta(
+            1,
+            "gpt-4*",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": 1.1,
+                "output_per_million_usd": 2.2
+            })),
+        );
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            1.1
+        );
+
+        table.apply_delta(
+            2,
+            "gpt-4o*",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": 0.9,
+                "output_per_million_usd": 1.8
+            })),
+        );
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            0.9
+        );
+
+        table.apply_delta(
+            3,
+            "gpt-4o",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": 0.5,
+                "output_per_million_usd": 1.0
+            })),
+        );
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            0.5
+        );
+
+        // Channel 2 wildcard beats file exact too.
+        table.apply_delta(
+            4,
+            "synced-wild-*",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": 0.25,
+                "output_per_million_usd": 0.5
+            })),
+        );
+        assert_eq!(
+            synced
+                .lookup("synced-wild-target", "synced-wild-target")
+                .unwrap()
+                .input_per_million_usd,
+            0.25
+        );
+
+        // Delete Channel 2 exact `gpt-4o` -> falls back to `gpt-4o*` (0.9).
+        table.apply_delta(5, "gpt-4o", SyncedDeltaOp::Delete);
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            0.9
+        );
+
+        // Delete `gpt-4o*` and `gpt-4*` -> immediately reverts to static inline exact `gpt-4o` (2.0).
+        table.apply_delta(6, "gpt-4o*", SyncedDeltaOp::Delete);
+        table.apply_delta(7, "gpt-4*", SyncedDeltaOp::Delete);
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            2.0
+        );
+        assert_eq!(observer_calls.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn synced_pricing_skips_malformed_json_and_invalid_prices() {
+        use shunt_plugin_sdk::{SyncedDeltaOp, SyncedTable};
+
+        let base = PricingCatalog::new(HashMap::new(), true, None).unwrap();
+        let table = SyncedTable::new("ai.pricing");
+        let synced = SyncedPricingCatalog::new(base, Some(&table));
+
+        table.apply_delta(
+            1,
+            "valid-custom",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": 1.25,
+                "output_per_million_usd": 2.5
+            })),
+        );
+        table.apply_delta(
+            2,
+            "malformed-entry",
+            SyncedDeltaOp::Upsert(serde_json::json!({ "not_a_price": "oops" })),
+        );
+        table.apply_delta(
+            3,
+            "negative-entry",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": -5.0,
+                "output_per_million_usd": 1.0
+            })),
+        );
+        table.apply_delta(
+            4,
+            "   ",
+            SyncedDeltaOp::Upsert(serde_json::json!({
+                "input_per_million_usd": 1.0,
+                "output_per_million_usd": 1.0
+            })),
+        );
+
+        assert_eq!(
+            synced
+                .lookup("valid-custom", "valid-custom")
+                .unwrap()
+                .input_per_million_usd,
+            1.25
+        );
+        assert!(
+            synced
+                .lookup("malformed-entry", "malformed-entry")
+                .is_none()
+        );
+        assert!(synced.lookup("negative-entry", "negative-entry").is_none());
+    }
+
+    #[test]
+    fn synced_pricing_builds_when_synced_table_missing() {
+        let base = PricingCatalog::new(HashMap::new(), true, None).unwrap();
+        let synced = SyncedPricingCatalog::new(base, None);
+        assert_eq!(
+            synced
+                .lookup("gpt-4o", "gpt-4o")
+                .unwrap()
+                .input_per_million_usd,
+            2.5
+        );
     }
 }

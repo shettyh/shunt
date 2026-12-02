@@ -18,9 +18,18 @@ export function LoginScreen({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !trimmedEmail.includes('@')) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    if (!password) {
+      setError('Password is required.');
+      return;
+    }
     setLoading(true);
     try {
-      await api.login(email, password);
+      await api.login(trimmedEmail, password);
       onSuccess();
     } catch (err) {
       setError(err instanceof ApiProblemError ? err.message : 'Sign-in failed');
@@ -63,7 +72,7 @@ export function LoginScreen({
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-3.5">
+        <form noValidate onSubmit={handleSubmit} className="space-y-3.5">
           <div>
             <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
               Email

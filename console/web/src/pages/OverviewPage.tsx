@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Blocks,
   Check,
   Code2,
   GitBranch,
   KeyRound,
+  RefreshCw,
   Rocket,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -16,9 +19,13 @@ import {
 import {
   AdminAuditEntry,
   api,
+  ApiProblemError,
   AuditChainVerification,
   Cluster,
   formatRelativeTime,
+  MetricsSummaryDto,
+  MetricsTimeseriesResponse,
+  MetricsWindow,
   NamespaceStateSummary,
   NodeRecord,
   shortDigest,
@@ -29,7 +36,10 @@ import {
 import { extractAiGatewayState, extractMcpGatewayState } from '../lib/gateway';
 import { NavSection } from '../components/CommandPalette';
 import { ClusterHeaderContext, PageHeader } from '../components/PageHeader';
-import { StatusIndicator, TagPill } from '../components/ui';
+import { SegmentedTabs, StatusIndicator, TagPill } from '../components/ui';
+import { formatCompactNum, formatNanoUsd } from '../components/ai/AiShared';
+import { SignalChartsGrid } from '../components/charts/SignalCharts';
+import { formatPercentRate } from '../components/traces/traceFormat';
 
 export function OverviewPage({
   cluster,
@@ -41,6 +51,7 @@ export function OverviewPage({
   onNavigate,
   onConnectNode,
   onPublish,
+  onInspectRouteTraces,
 }: {
   cluster: Cluster;
   headerCtx: ClusterHeaderContext;
@@ -51,30 +62,142 @@ export function OverviewPage({
   onNavigate: (s: NavSection) => void;
   onConnectNode: () => void;
   onPublish: () => void;
+  onInspectRouteTraces?: (routeId: string) => void;
 }) {
   const [nodes, setNodes] = useState<NodeRecord[]>([]);
+  const [nodesForbidden, setNodesForbidden] = useState(false);
   const [namespaces, setNamespaces] = useState<NamespaceStateSummary[]>([]);
+  const [namespacesForbidden, setNamespacesForbidden] = useState(false);
   const [audit, setAudit] = useState<AdminAuditEntry[]>([]);
+  const [auditForbidden, setAuditForbidden] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [auditCheck, setAuditCheck] = useState<AuditChainVerification | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+
+  const [windowSel, setWindowSel] = useState<MetricsWindow>('1h');
+  const [summary, setSummary] = useState<MetricsSummaryDto | null>(null);
+  const [timeseries, setTimeseries] = useState<MetricsTimeseriesResponse | null>(null);
+  const [metricsLoading, setMetricsLoading] = useState(false);
+  const [metricsError, setMetricsError] = useState<{ message: string; forbidden: boolean } | null>(null);
+  const metricsReqIdRef = useRef(0);
+  const overviewReqIdRef = useRef(0);
+
+  const loadOverviewData = useCallback(async () => {
+    const reqId = ++overviewReqIdRef.current;
+    setNodesForbidden(false);
+    setNamespacesForbidden(false);
+    setAuditForbidden(false);
+    setAuditError(null);
+    setOverviewError(null);
+
+    const [nodesRes, nsRes, auditRes, verifyRes] = await Promise.allSettled([
+      api.listNodes(cluster.slug),
+      api.listStateNamespaces(cluster.slug),
+      api.listAdminAudit({ limit: 12, cluster: cluster.slug }),
+      api.verifyAdminAudit(),
+    ]);
+
+    if (reqId !== overviewReqIdRef.current) return;
+
+    const errs: string[] = [];
+    if (nodesRes.status === 'fulfilled') {
+      setNodes(nodesRes.value);
+    } else {
+      setNodes([]);
+      if (nodesRes.reason instanceof ApiProblemError && nodesRes.reason.status === 403) {
+        setNodesForbidden(true);
+      } else {
+        errs.push(
+          nodesRes.reason instanceof ApiProblemError
+            ? nodesRes.reason.message
+            : 'Failed to load fleet nodes'
+        );
+      }
+    }
+
+    if (nsRes.status === 'fulfilled') {
+      setNamespaces(nsRes.value);
+    } else {
+      setNamespaces([]);
+      if (nsRes.reason instanceof ApiProblemError && nsRes.reason.status === 403) {
+        setNamespacesForbidden(true);
+      } else {
+        errs.push(
+          nsRes.reason instanceof ApiProblemError
+            ? nsRes.reason.message
+            : 'Failed to load Channel 2 namespaces'
+        );
+      }
+    }
+
+    if (auditRes.status === 'fulfilled') {
+      setAudit(auditRes.value);
+    } else {
+      setAudit([]);
+      if (auditRes.reason instanceof ApiProblemError && auditRes.reason.status === 403) {
+        setAuditForbidden(true);
+      } else {
+        setAuditError(
+          auditRes.reason instanceof ApiProblemError
+            ? auditRes.reason.message
+            : 'Failed to load admin audit log'
+        );
+      }
+    }
+
+    if (verifyRes.status === 'fulfilled') {
+      setAuditCheck(verifyRes.value);
+    } else {
+      setAuditCheck(null);
+      if (!(verifyRes.reason instanceof ApiProblemError && verifyRes.reason.status === 403)) {
+        errs.push(
+          verifyRes.reason instanceof ApiProblemError
+            ? verifyRes.reason.message
+            : 'Failed to verify admin audit hash chain'
+        );
+      }
+    }
+
+    if (errs.length > 0) {
+      setOverviewError(errs[0]);
+    }
+  }, [cluster.slug]);
 
   useEffect(() => {
-    let active = true;
-    Promise.all([
-      api.listNodes(cluster.slug).catch(() => []),
-      api.listStateNamespaces(cluster.slug).catch(() => []),
-      api.listAdminAudit(12).catch(() => []),
-      api.verifyAdminAudit().catch(() => null),
-    ]).then(([n, ns, a, v]) => {
-      if (!active) return;
-      setNodes(n);
-      setNamespaces(ns);
-      setAudit(a);
-      setAuditCheck(v);
-    });
-    return () => {
-      active = false;
-    };
-  }, [cluster.slug]);
+    void loadOverviewData();
+  }, [loadOverviewData]);
+
+  const loadMetrics = useCallback(async () => {
+    const reqId = ++metricsReqIdRef.current;
+    setMetricsLoading(true);
+    setMetricsError(null);
+    try {
+      const [sum, ts] = await Promise.all([
+        api.getMetricsSummary(cluster.slug, { window: windowSel }),
+        api.getMetricsTimeseries(cluster.slug, { window: windowSel }),
+      ]);
+      if (reqId !== metricsReqIdRef.current) return;
+      setSummary(sum);
+      setTimeseries(ts);
+    } catch (err) {
+      if (reqId !== metricsReqIdRef.current) return;
+      setSummary(null);
+      setTimeseries(null);
+      const isForbidden = err instanceof ApiProblemError && err.status === 403;
+      setMetricsError({
+        message: err instanceof ApiProblemError ? err.message : String(err),
+        forbidden: isForbidden,
+      });
+    } finally {
+      if (reqId === metricsReqIdRef.current) {
+        setMetricsLoading(false);
+      }
+    }
+  }, [cluster.slug, windowSel]);
+
+  useEffect(() => {
+    void loadMetrics();
+  }, [loadMetrics]);
 
   const ai = useMemo(() => extractAiGatewayState(resources), [resources]);
   const mcp = useMemo(() => extractMcpGatewayState(resources), [resources]);
@@ -162,9 +285,25 @@ export function OverviewPage({
         }
       />
 
-      {/* Quiet Single-Line Operational Pulse (No heavy 4-box dashboard slop) */}
+      {/* Quiet Single-Line Operational Pulse */}
+      {overviewError && (
+        <div
+          role="alert"
+          className="px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+          style={{
+            background: 'var(--danger-soft)',
+            borderBottom: '1px solid var(--danger-border)',
+            color: 'var(--danger)',
+          }}
+        >
+          <span>{overviewError}</span>
+          <button type="button" className="btn btn-sm" onClick={() => void loadOverviewData()}>
+            Retry
+          </button>
+        </div>
+      )}
       <div
-        className="px-6 py-3.5 flex flex-wrap items-center gap-x-7 gap-y-2 tabular text-[13px]"
+        className="px-4 sm:px-6 py-3.5 flex flex-wrap items-center gap-x-7 gap-y-2 tabular text-[13px]"
         style={{ borderBottom: '1px solid var(--border-row)' }}
       >
         <button
@@ -185,7 +324,7 @@ export function OverviewPage({
         >
           <span style={{ color: 'var(--ink-muted)' }}>Virtual Keys</span>
           <span className="font-semibold" style={{ color: 'var(--ink)' }}>
-            {virtualKeysCount}
+            {namespacesForbidden ? '—' : virtualKeysCount}
           </span>
         </button>
 
@@ -198,7 +337,7 @@ export function OverviewPage({
           <span className="font-semibold" style={{ color: 'var(--ink)' }}>
             {mcp.servers.length}
           </span>
-          {mcpAgentsCount > 0 && (
+          {!namespacesForbidden && mcpAgentsCount > 0 && (
             <span style={{ color: 'var(--ink-muted)' }}>· {mcpAgentsCount} agents</span>
           )}
         </button>
@@ -210,7 +349,7 @@ export function OverviewPage({
         >
           <span style={{ color: 'var(--ink-muted)' }}>Fleet</span>
           <span className="font-semibold" style={{ color: 'var(--ink)' }}>
-            {syncedNodes}/{nodes.length} synced
+            {nodesForbidden ? 'Restricted' : `${syncedNodes}/${nodes.length} synced`}
           </span>
         </button>
 
@@ -230,20 +369,312 @@ export function OverviewPage({
           onClick={() => onNavigate('security')}
           className="btn-ghost px-1.5 py-0.5 text-[13px] ml-auto"
         >
-          <ShieldCheck
-            size={14}
-            style={{ color: auditCheck?.valid ? 'var(--ok)' : 'var(--ink-muted)' }}
-          />
-          <span style={{ color: 'var(--ink-muted)' }}>
-            {auditCheck?.valid ? `Audit verified (${auditCheck.checked_entries})` : 'Audit'}
-          </span>
+          {auditCheck?.valid === false ? (
+            <>
+              <ShieldAlert size={14} style={{ color: 'var(--danger)' }} />
+              <span className="font-semibold" style={{ color: 'var(--danger)' }}>
+                Audit tampered
+              </span>
+            </>
+          ) : (
+            <>
+              <ShieldCheck
+                size={14}
+                style={{ color: auditCheck?.valid ? 'var(--ok)' : 'var(--ink-muted)' }}
+              />
+              <span style={{ color: 'var(--ink-muted)' }}>
+                {auditCheck?.valid
+                  ? `Audit verified (${auditCheck.checked_entries})`
+                  : auditForbidden
+                    ? 'Security'
+                    : 'Audit'}
+              </span>
+            </>
+          )}
         </button>
       </div>
 
-      {/* Guided Quickstart Checklist (Cloudflare-style progressive onboarding) */}
+      {/* Golden-Signal Observability Dashboard (RFC 0027) */}
+      <section className="px-4 sm:px-6 py-5 space-y-4" style={{ borderBottom: '1px solid var(--border-row)' }}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
+              Golden Signals
+            </div>
+            {timeseries && (
+              <TagPill mono>{timeseries.granularity} rollup</TagPill>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+            <SegmentedTabs
+              value={windowSel}
+              onChange={setWindowSel}
+              items={[
+                { id: '15m', label: '15m' },
+                { id: '1h', label: '1h' },
+                { id: '24h', label: '24h' },
+                { id: '7d', label: '7d' },
+                { id: '30d', label: '30d' },
+              ]}
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void loadMetrics()}
+              disabled={metricsLoading}
+              title="Refresh golden-signal metrics"
+            >
+              <RefreshCw size={12} className={metricsLoading ? 'animate-spin' : ''} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => onNavigate('traces')}
+            >
+              <Activity size={12} />
+              <span>Trace Explorer</span>
+            </button>
+          </div>
+        </div>
+
+        {metricsError ? (
+          <div
+            role="alert"
+            className="p-3 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+            style={{
+              background: metricsError.forbidden ? 'var(--warn-soft)' : 'var(--danger-soft)',
+              border: `1px solid ${metricsError.forbidden ? 'var(--warn-border)' : 'var(--danger-border)'}`,
+              color: metricsError.forbidden ? 'var(--warn)' : 'var(--danger)',
+            }}
+          >
+            <span>
+              {metricsError.forbidden
+                ? `Golden-signal telemetry requires read permission (403 Forbidden): ${metricsError.message}`
+                : `Failed to load golden-signal metrics: ${metricsError.message}`}
+            </span>
+            <button type="button" className="btn btn-sm" onClick={() => void loadMetrics()}>
+              <RefreshCw size={12} />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : summary ? (
+          <div className="space-y-4">
+            {/* 3-Pillar KPI Cards */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 tabular">
+              {/* HTTP API Card */}
+              <div className="card-quiet p-4 space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <GitBranch size={14} style={{ color: 'var(--info)' }} />
+                    <span className="text-[13.5px] font-semibold">HTTP API</span>
+                  </div>
+                  <TagPill dot={summary.http.error_5xx_count > 0 ? 'danger' : 'ok'} mono>
+                    {formatPercentRate(summary.http.error_rate)} err
+                  </TagPill>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-[12px]">
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>Requests</div>
+                    <div className="text-[16px] font-semibold">
+                      {formatCompactNum(summary.http.total_requests)}
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {summary.http.rps.toFixed(2)} rps
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>P95 / P99</div>
+                    <div className="text-[16px] font-semibold">
+                      {summary.http.p95_latency_ms.toFixed(1)}ms
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      p99 {summary.http.p99_latency_ms.toFixed(1)}ms
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>4xx / 5xx</div>
+                    <div className="text-[16px] font-semibold">
+                      {summary.http.error_4xx_count} / {summary.http.error_5xx_count}
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      ttfb {summary.http.avg_ttfb_ms.toFixed(1)}ms
+                    </div>
+                  </div>
+                </div>
+
+                {summary.http.top_slow_routes.length > 0 && (
+                  <div className="pt-2 space-y-1" style={{ borderTop: '1px solid var(--border-row)' }}>
+                    <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
+                      Top Slow Routes
+                    </div>
+                    <div className="w-full overflow-x-auto">
+                      <div className="space-y-1">
+                        {summary.http.top_slow_routes.slice(0, 3).map((r) => (
+                          <button
+                            key={r.route_id}
+                            type="button"
+                            onClick={() => {
+                              if (onInspectRouteTraces) {
+                                onInspectRouteTraces(r.route_id);
+                              } else {
+                                onNavigate('traces');
+                              }
+                            }}
+                            className="w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded text-left text-[12px] border-0 bg-transparent hover:bg-[var(--surface-subtle)] cursor-pointer"
+                            style={{ color: 'var(--ink)' }}
+                          >
+                            <span className="mono truncate">{r.route_id}</span>
+                            <span className="mono shrink-0" style={{ color: 'var(--ink-secondary)' }}>
+                              {r.p95_latency_ms.toFixed(1)}ms · {r.request_count} req
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* AI Gateway Card */}
+              <div className="card-quiet p-4 space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles size={14} style={{ color: 'var(--brand)' }} />
+                    <span className="text-[13.5px] font-semibold">AI Gateway</span>
+                  </div>
+                  <TagPill dot="brand" mono>
+                    {formatNanoUsd(summary.ai.cost_nano_usd)}
+                  </TagPill>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-[12px]">
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>AI Calls</div>
+                    <div className="text-[16px] font-semibold">
+                      {formatCompactNum(summary.ai.total_requests)}
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {summary.ai.tokens_per_sec.toFixed(1)} tok/s
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>TTFT P95</div>
+                    <div className="text-[16px] font-semibold">
+                      {summary.ai.ttft_p95_ms.toFixed(1)}ms
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {formatPercentRate(summary.ai.failover_rate)} failover
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>Cache Hit</div>
+                    <div className="text-[16px] font-semibold">
+                      {formatPercentRate(summary.ai.cache_hit_rate)}
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ok)' }}>
+                      saved {formatNanoUsd(summary.ai.saved_cost_nano_usd)}
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="pt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                  style={{ borderTop: '1px solid var(--border-row)', color: 'var(--ink-muted)' }}
+                >
+                  <span className="mono">
+                    {formatCompactNum(summary.ai.input_tokens)}in /{' '}
+                    {formatCompactNum(summary.ai.output_tokens)}out /{' '}
+                    {formatCompactNum(summary.ai.cached_tokens)} cached
+                  </span>
+                  <span className="mono">
+                    {summary.ai.guardrail_blocks} blk · {summary.ai.guardrail_redactions} red
+                  </span>
+                </div>
+              </div>
+
+              {/* MCP Gateway Card */}
+              <div className="card-quiet p-4 space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Blocks size={14} style={{ color: 'var(--info)' }} />
+                    <span className="text-[13.5px] font-semibold">MCP Gateway</span>
+                  </div>
+                  <TagPill
+                    dot={summary.mcp.active_kill_switches > 0 ? 'danger' : 'ok'}
+                    mono
+                  >
+                    {summary.mcp.active_kill_switches} kill-switch
+                    {summary.mcp.active_kill_switches === 1 ? '' : 'es'}
+                  </TagPill>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-[12px]">
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>Tool Calls</div>
+                    <div className="text-[16px] font-semibold">
+                      {formatCompactNum(summary.mcp.tool_calls)}
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {summary.mcp.tool_calls_rps.toFixed(2)} rps
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>Tool Errors</div>
+                    <div className="text-[16px] font-semibold">
+                      {summary.mcp.tool_errors}
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {formatPercentRate(summary.mcp.tool_error_rate)} rate
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ color: 'var(--ink-muted)' }}>Approvals</div>
+                    <div className="text-[16px] font-semibold">
+                      {summary.mcp.pending_approvals} pend
+                    </div>
+                    <div className="mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      {summary.mcp.approved_approvals} ok · {summary.mcp.denied_approvals} deny
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="pt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                  style={{ borderTop: '1px solid var(--border-row)', color: 'var(--ink-muted)' }}
+                >
+                  <span>Total MCP requests: {formatCompactNum(summary.mcp.total_requests)}</span>
+                  <span
+                    className="mono"
+                    style={{
+                      color:
+                        summary.mcp.loop_breaker_trips > 0 ? 'var(--warn)' : 'var(--ink-muted)',
+                    }}
+                  >
+                    {summary.mcp.loop_breaker_trips} loop-breaker trips
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Zero-Dependency Inline SVG Timeseries Charts */}
+            <SignalChartsGrid
+              points={timeseries?.points ?? []}
+              granularity={timeseries?.granularity ?? '1m'}
+            />
+          </div>
+        ) : (
+          <div className="py-6 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+            Loading golden signals…
+          </div>
+        )}
+      </section>
+
+      {/* Guided Quickstart Checklist */}
       {showQuickstart && (
         <section style={{ borderBottom: '1px solid var(--border-row)' }}>
-          <div className="px-6 pt-5 pb-2 flex items-center justify-between">
+          <div className="px-4 sm:px-6 pt-5 pb-2 flex items-center justify-between">
             <div className="text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
               Get started with {cluster.name}
             </div>
@@ -253,8 +684,8 @@ export function OverviewPage({
           </div>
           <div>
             {checklist.map((item, idx) => (
-              <div key={item.id} className="row-item">
-                <div className="flex items-center gap-3.5 min-w-0">
+              <div key={item.id} className="row-item flex-wrap">
+                <div className="flex items-center gap-3.5 min-w-0 flex-1">
                   <div
                     className="icon-tile"
                     style={{
@@ -298,13 +729,13 @@ export function OverviewPage({
         </section>
       )}
 
-      {/* Gateway Surfaces Summary (Direct Discoverability into Shunt's 3 Pillars) */}
+      {/* Gateway Surfaces Summary */}
       <section style={{ borderBottom: '1px solid var(--border-row)' }}>
-        <div className="px-6 pt-5 pb-2 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
+        <div className="px-4 sm:px-6 pt-5 pb-2 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
           Gateway Surfaces
         </div>
 
-        <div className="row-item row-item-clickable" onClick={() => onNavigate('ai')}>
+        <div className="row-item row-item-clickable flex-wrap" onClick={() => onNavigate('ai')}>
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="icon-tile">
               <Sparkles size={15} style={{ color: 'var(--brand)' }} />
@@ -334,7 +765,7 @@ export function OverviewPage({
           </div>
         </div>
 
-        <div className="row-item row-item-clickable" onClick={() => onNavigate('mcp')}>
+        <div className="row-item row-item-clickable flex-wrap" onClick={() => onNavigate('mcp')}>
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="icon-tile">
               <Blocks size={15} />
@@ -359,7 +790,7 @@ export function OverviewPage({
           </div>
         </div>
 
-        <div className="row-item row-item-clickable" onClick={() => onNavigate('routes')}>
+        <div className="row-item row-item-clickable flex-wrap" onClick={() => onNavigate('routes')}>
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="icon-tile">
               <GitBranch size={15} />
@@ -384,9 +815,9 @@ export function OverviewPage({
         </div>
       </section>
 
-      {/* Recent Control Plane Activity — Pure Editorial Rows */}
+      {/* Recent Control Plane Activity */}
       <section>
-        <div className="px-6 pt-5 pb-2 flex items-center justify-between">
+        <div className="px-4 sm:px-6 pt-5 pb-2 flex flex-wrap items-center justify-between gap-2">
           <div className="text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-muted)' }}>
             Recent Activity
           </div>
@@ -410,8 +841,44 @@ export function OverviewPage({
           </div>
         </div>
 
-        {audit.length === 0 ? (
-          <div className="px-6 py-10 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+        {auditCheck?.valid === false && (
+          <div
+            role="alert"
+            className="mx-4 sm:mx-6 mb-3 px-3.5 py-2.5 rounded-lg flex items-center gap-2 text-[12.5px]"
+            style={{
+              background: 'var(--danger-soft)',
+              border: '1px solid var(--danger-border)',
+              color: 'var(--danger)',
+            }}
+          >
+            <AlertTriangle size={14} className="shrink-0" />
+            <span>
+              Admin audit hash-chain tampering detected at seq #{auditCheck.first_tampered_seq ?? '?'}. Inspect Security &rarr; Audit Log immediately.
+            </span>
+          </div>
+        )}
+
+        {auditForbidden ? (
+          <div className="px-4 sm:px-6 py-8 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+            Admin audit log requires <span className="mono">AuditRead</span> permission.
+          </div>
+        ) : auditError ? (
+          <div
+            role="alert"
+            className="mx-4 sm:mx-6 my-3 px-3.5 py-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+            style={{
+              background: 'var(--danger-soft)',
+              border: '1px solid var(--danger-border)',
+              color: 'var(--danger)',
+            }}
+          >
+            <span>Failed to load recent activity: {auditError}</span>
+            <button type="button" className="btn btn-sm" onClick={() => void loadOverviewData()}>
+              Retry
+            </button>
+          </div>
+        ) : audit.length === 0 ? (
+          <div className="px-4 sm:px-6 py-10 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
             No control-plane events recorded yet.
           </div>
         ) : (
@@ -427,7 +894,7 @@ export function OverviewPage({
                       ? Terminal
                       : Activity;
               return (
-                <div key={entry.seq} className="row-item">
+                <div key={entry.seq} className="row-item flex-wrap">
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="icon-tile">
                       <Icon size={14} />

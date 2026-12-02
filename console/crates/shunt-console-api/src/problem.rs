@@ -43,6 +43,13 @@ impl IntoResponse for ApiError {
                 msg,
                 Vec::new(),
             ),
+            ConsoleError::Gone(msg) => (
+                StatusCode::GONE,
+                "https://shunt.dev/problems/gone",
+                "Gone",
+                msg,
+                Vec::new(),
+            ),
             ConsoleError::PreconditionFailed { expected, actual } => (
                 StatusCode::PRECONDITION_FAILED,
                 "https://shunt.dev/problems/etag-mismatch",
@@ -70,6 +77,20 @@ impl IntoResponse for ApiError {
                 StatusCode::BAD_REQUEST,
                 "https://shunt.dev/problems/bad-request",
                 "Bad Request",
+                msg,
+                Vec::new(),
+            ),
+            ConsoleError::TooManyRequests(msg) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "https://shunt.dev/problems/too-many-requests",
+                "Too Many Requests",
+                msg,
+                Vec::new(),
+            ),
+            ConsoleError::PayloadTooLarge(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "https://shunt.dev/problems/payload-too-large",
+                "Payload Too Large",
                 msg,
                 Vec::new(),
             ),
@@ -114,7 +135,7 @@ impl IntoResponse for ApiError {
             diagnostics,
         };
         let json = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
-        (
+        let mut resp = (
             status,
             [(
                 header::CONTENT_TYPE,
@@ -122,6 +143,11 @@ impl IntoResponse for ApiError {
             )],
             json,
         )
-            .into_response()
+            .into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        }
+        resp
     }
 }

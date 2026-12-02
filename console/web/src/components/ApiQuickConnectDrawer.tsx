@@ -45,8 +45,16 @@ export function ApiQuickConnectDrawer({
   const [apiKey, setApiKey] = useState(prefillKey || 'sk-shunt-your-virtual-key');
 
   useEffect(() => {
-    if (prefillKey) setApiKey(prefillKey);
-  }, [prefillKey]);
+    setApiKey(prefillKey || 'sk-shunt-your-virtual-key');
+  }, [prefillKey, clusterSlug]);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab, open]);
+
+  useEffect(() => {
+    setModel(modelChoices[0] || 'gpt-4o');
+  }, [clusterSlug]);
 
   useEffect(() => {
     setGatewayHost(`http://127.0.0.1:${listenPort}`);

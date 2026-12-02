@@ -43,6 +43,7 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
   const [bootResult, setBootResult] = useState<InitialBootstrapResult | null>(null);
   const [nodeLabels, setNodeLabels] = useState('ring=stable,region=us-east-1');
   const [connectedNodes, setConnectedNodes] = useState<NodeRecord[]>([]);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -61,7 +62,38 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
     adminPassword.length >= 8 &&
     orgSlug.trim().length > 0;
 
-  const handleBootstrap = async () => {
+  const handleStep1Submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminName.trim()) {
+      setError('Full name is required.');
+      return;
+    }
+    if (!adminEmail.trim() || !adminEmail.includes('@')) {
+      setError('Enter a valid administrator email address.');
+      return;
+    }
+    if (adminPassword.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+    if (!orgSlug.trim()) {
+      setError('Organization slug is required.');
+      return;
+    }
+    setError(null);
+    setStep(2);
+  };
+
+  const handleBootstrap = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!clusterSlug.trim()) {
+      setError('Cluster slug is required.');
+      return;
+    }
+    if (configSource === 'import' && !importToml.trim()) {
+      setError('Paste or upload a shunt.toml configuration to import.');
+      return;
+    }
     setError(null);
     setSubmitting(true);
     try {
@@ -90,12 +122,18 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
   useEffect(() => {
     if (step !== 3 || !bootResult) return;
     let active = true;
+    setPollWarning(null);
     const poll = async () => {
       try {
         const nodes = await api.listNodes(bootResult.cluster.slug);
-        if (active) setConnectedNodes(nodes);
-      } catch {
-        // ignore transient errors
+        if (active) {
+          setConnectedNodes(nodes);
+          setPollWarning(null);
+        }
+      } catch (err) {
+        if (active) {
+          setPollWarning(err instanceof ApiProblemError ? err.message : 'Unable to reach control plane');
+        }
       }
     };
     poll();
@@ -108,17 +146,17 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
 
   return (
     <div
-      className="min-h-screen flex flex-col items-center justify-center p-6"
+      className="min-h-screen flex flex-col items-center justify-center p-4 sm:p-6"
       style={{ background: 'var(--shell)' }}
     >
       <div className="w-full max-w-2xl">
-        <div className="flex items-center justify-between mb-5 px-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-5 px-1">
           <div className="flex items-center gap-2.5">
             <ShuntMark size={28} />
             <span className="font-semibold text-[15px] tracking-tight">Shunt Console</span>
           </div>
 
-          <div className="flex items-center gap-1.5 text-[12px] tabular">
+          <div className="flex flex-wrap items-center gap-1.5 text-[12px] tabular">
             {[
               { n: 1, label: 'Admin' },
               { n: 2, label: 'Cluster' },
@@ -156,7 +194,7 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
           )}
 
           {step === 1 && (
-            <div className="space-y-5">
+            <form noValidate onSubmit={handleStep1Submit} className="space-y-5">
               <div>
                 <h1 className="m-0 text-[20px] font-semibold tracking-[-0.02em]">
                   Create administrator account
@@ -220,21 +258,27 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between pt-2">
+              {!canAdvanceStep1 && (
+                <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                  Enter a valid email, an 8+ character password, and an organization slug to continue.
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <span className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                   <Shield size={13} />
                   <span>Argon2id · Ed25519 releases · AES-256-GCM vault</span>
                 </span>
-                <button type="button" className="btn btn-primary" disabled={!canAdvanceStep1} onClick={() => setStep(2)}>
+                <button type="submit" className="btn btn-primary" disabled={!canAdvanceStep1}>
                   <span>Continue</span>
                   <ArrowRight size={14} />
                 </button>
               </div>
-            </div>
+            </form>
           )}
 
           {step === 2 && (
-            <div className="space-y-5">
+            <form noValidate onSubmit={handleBootstrap} className="space-y-5">
               <div>
                 <h1 className="m-0 text-[20px] font-semibold tracking-[-0.02em]">
                   Create your first cluster
@@ -330,7 +374,7 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
                     className="input-base mono text-[12.5px] min-h-[120px]"
                     value={importToml}
                     onChange={(e) => setImportToml(e.target.value)}
-                    placeholder="[server]\nlisten = &quot;0.0.0.0:8080&quot;"
+                    placeholder={'[server]\nlisten = "0.0.0.0:8080"'}
                   />
                 </div>
               )}
@@ -340,22 +384,21 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
                 <span>Validate and publish Release v1 immediately</span>
               </label>
 
-              <div className="flex items-center justify-between pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <button type="button" className="btn" onClick={() => setStep(1)}>
                   <ArrowLeft size={14} />
                   <span>Back</span>
                 </button>
                 <button
-                  type="button"
+                  type="submit"
                   className="btn btn-primary"
                   disabled={submitting || !clusterSlug.trim() || (configSource === 'import' && !importToml.trim())}
-                  onClick={handleBootstrap}
                 >
                   {submitting ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
                   <span>{submitting ? 'Initializing…' : 'Initialize Console'}</span>
                 </button>
               </div>
-            </div>
+            </form>
           )}
 
           {step === 3 && bootResult && (
@@ -395,9 +438,9 @@ export function SetupWizard({ onComplete }: { onComplete: () => void }) {
                     </span>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-2.5 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                  <div className="flex items-center gap-2.5 text-[13px]" style={{ color: pollWarning ? 'var(--warn)' : 'var(--ink-muted)' }}>
                     <Radio size={15} className="animate-pulse" style={{ color: 'var(--brand)' }} />
-                    <span>Listening for first node enrollment…</span>
+                    <span>{pollWarning ? `Waiting for node status (${pollWarning})` : 'Listening for first node enrollment…'}</span>
                   </div>
                 )}
                 <Server size={15} style={{ color: 'var(--ink-muted)' }} />

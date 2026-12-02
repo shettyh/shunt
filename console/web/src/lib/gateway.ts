@@ -6,33 +6,39 @@
  * canonically ordered plugin chains) while preserving lossless round-trips for imported `shunt.toml`.
  */
 
-import { api, slugify, TopologyResource } from './api';
+import {
+  AiEndpointKind,
+  api,
+  BuiltinDetector,
+  GuardrailAction,
+  GuardrailDirection,
+  McpApprovalRuleEntry,
+  ProviderDialect,
+  ProviderPreset,
+  RedactionMode,
+  RoutingStrategy,
+  slugify,
+  StreamViolationMode,
+  TeamBudgetWindow,
+  TopologyResource,
+} from './api';
+import { stripNullsFromValue } from './hookMask';
 
 // =============================================================================
 // Built-in Shunt AI Provider Presets (mirrors `crates/shunt-ai/src/presets.rs`)
 // =============================================================================
 
-export type ProviderPresetId =
-  | 'openai'
-  | 'anthropic'
-  | 'gemini'
-  | 'bedrock'
-  | 'azure_openai'
-  | 'groq'
-  | 'deepseek'
-  | 'openrouter'
-  | 'mistral'
-  | 'xai'
-  | 'together'
-  | 'fireworks'
-  | 'cohere'
-  | 'ollama'
-  | 'vllm'
-  | 'jina'
-  | 'voyage'
-  | 'custom';
+export type ProviderPresetId = ProviderPreset | 'custom';
 
-export type ProviderAuthKind = 'vault' | 'env' | 'aws_sigv4' | 'client_passthrough' | 'none';
+export type ProviderAuthKind =
+  | 'vault'
+  | 'env'
+  | 'aws_sigv4'
+  | 'aws_iam'
+  | 'gcp_iam'
+  | 'azure_ad'
+  | 'client_passthrough'
+  | 'none';
 
 export interface ProviderPresetMeta {
   id: ProviderPresetId;
@@ -361,8 +367,10 @@ export interface UpstreamSpec {
 export interface AiProviderView {
   slug: string;
   preset: ProviderPresetId;
+  dialect?: ProviderDialect;
   baseUrl: string;
   upstreamName: string;
+  upstreamResolved: boolean;
   authSummary: string;
   authKind: ProviderAuthKind;
   keyRefs: string[];
@@ -378,14 +386,25 @@ export interface AiModelTarget {
   provider: string;
   upstream: string;
   model?: string;
+  endpoint_override?: string;
   weight?: number;
   capabilities?: string[];
+  context_window?: number;
+  max_output_tokens?: number;
+  zdr?: boolean;
+  regions?: string[];
+  tags?: string[];
+  upstream_rpm?: number;
+  upstream_tpm?: number;
+  ttft_timeout_ms?: number;
+  default_params?: Record<string, unknown>;
+  override_params?: Record<string, unknown>;
 }
 
 export interface AiModelAliasView {
   name: string;
   kind: 'alias' | 'rule';
-  strategy: 'priority' | 'weighted' | 'latency' | 'cost';
+  strategy: RoutingStrategy;
   targets: AiModelTarget[];
 }
 
@@ -399,16 +418,27 @@ export interface AiProtectionView {
   rateLimitRpm: number;
   rateLimitTpm: number;
   budgetEnabled: boolean;
-  budgetWindow: 'daily' | 'weekly' | 'monthly';
+  budgetWindow: TeamBudgetWindow;
   budgetMode: 'hard' | 'soft';
   budgetDefaultUsd: number;
+  budgetSyncNamespace: string;
+  pricingSyncNamespace: string;
   cacheEnabled: boolean;
   cacheTtlSecs: number;
   cacheStreaming: boolean;
+  cacheMaxEntries: number;
+  cacheSingleflight: boolean;
+  cacheEndpoints: AiEndpointKind[];
+  cacheSemanticEnabled: boolean;
   guardrailsEnabled: boolean;
   guardrailsPresets: string[];
-  guardrailsAction: 'redact' | 'block' | 'warn';
+  guardrailsDetectors: BuiltinDetector[];
+  guardrailsDirection: GuardrailDirection;
+  guardrailsAction: GuardrailAction;
+  guardrailsRedactionMode: RedactionMode;
+  guardrailsStreamViolation: StreamViolationMode;
   usageTrackerEnabled: boolean;
+  auditEnabled: boolean;
 }
 
 export interface AiGatewayState {
@@ -418,7 +448,7 @@ export interface AiGatewayState {
   providers: AiProviderView[];
   models: AiModelAliasView[];
   exposedModels: string[];
-  defaultStrategy: 'priority' | 'weighted' | 'latency' | 'cost';
+  defaultStrategy: RoutingStrategy;
   protection: AiProtectionView;
 }
 
@@ -442,7 +472,7 @@ export interface McpProtectionView {
   argumentDetectors: string[];
   responseDetectors: string[];
   deniedTools: string[];
-  requireApprovalTools: string[];
+  requireApprovalTools: McpApprovalRuleEntry[];
   rateLimitEnabled: boolean;
   rpm: number;
   toolRpm: number;
@@ -514,11 +544,32 @@ function detectAuthSummary(cfg: Record<string, unknown>): {
       refs: [String(auth.access_key_id || ''), String(auth.secret_access_key || '')].filter(Boolean),
     };
   }
+  if (authType === 'aws_iam') {
+    return {
+      kind: 'aws_iam',
+      summary: `AWS IAM (${typeof auth.mode === 'string' ? auth.mode : 'auto'})`,
+      refs: [],
+    };
+  }
+  if (authType === 'gcp_iam') {
+    return {
+      kind: 'gcp_iam',
+      summary: `GCP IAM (${typeof auth.mode === 'string' ? auth.mode : 'auto'})`,
+      refs: [],
+    };
+  }
+  if (authType === 'azure_ad') {
+    return {
+      kind: 'azure_ad',
+      summary: `Azure AD (${typeof auth.mode === 'string' ? auth.mode : 'auto'})`,
+      refs: [],
+    };
+  }
   if (authType === 'client_passthrough') {
     return { kind: 'client_passthrough', summary: 'Client BYOK', refs: [] };
   }
-  if (authType === 'aws_iam' || authType === 'gcp_iam' || authType === 'azure_ad') {
-    return { kind: 'aws_sigv4', summary: authType.toUpperCase(), refs: [] };
+  if (authType === 'none') {
+    return { kind: 'none', summary: 'No auth', refs: [] };
   }
 
   const refs: string[] = [];
@@ -552,6 +603,49 @@ function detectAuthSummary(cfg: Record<string, unknown>): {
   return { kind, summary: label, refs };
 }
 
+function parseTargetSpecView(t: unknown): AiModelTarget {
+  const to = asObj(t);
+  return {
+    provider: String(to.provider || ''),
+    upstream: String(to.upstream || to.provider || ''),
+    model: typeof to.model === 'string' ? to.model : undefined,
+    endpoint_override: typeof to.endpoint_override === 'string' ? to.endpoint_override : undefined,
+    weight: typeof to.weight === 'number' ? to.weight : undefined,
+    capabilities: Array.isArray(to.capabilities) ? to.capabilities.map(String) : undefined,
+    context_window: typeof to.context_window === 'number' ? to.context_window : undefined,
+    max_output_tokens: typeof to.max_output_tokens === 'number' ? to.max_output_tokens : undefined,
+    zdr: typeof to.zdr === 'boolean' ? to.zdr : undefined,
+    regions: Array.isArray(to.regions) ? to.regions.map(String) : undefined,
+    tags: Array.isArray(to.tags) ? to.tags.map(String) : undefined,
+    upstream_rpm: typeof to.upstream_rpm === 'number' ? to.upstream_rpm : undefined,
+    upstream_tpm: typeof to.upstream_tpm === 'number' ? to.upstream_tpm : undefined,
+    ttft_timeout_ms: typeof to.ttft_timeout_ms === 'number' ? to.ttft_timeout_ms : undefined,
+    default_params: to.default_params && typeof to.default_params === 'object' ? asObj(to.default_params) : undefined,
+    override_params: to.override_params && typeof to.override_params === 'object' ? asObj(to.override_params) : undefined,
+  };
+}
+
+function normalizeStrategy(raw: unknown, fallback: RoutingStrategy = 'priority'): RoutingStrategy {
+  if (
+    raw === 'priority' ||
+    raw === 'weighted' ||
+    raw === 'latency' ||
+    raw === 'cost' ||
+    raw === 'throughput' ||
+    raw === 'headroom'
+  ) {
+    return raw;
+  }
+  return fallback;
+}
+
+function normalizeTeamBudgetWindow(raw: unknown): TeamBudgetWindow {
+  if (raw === 'hourly' || raw === 'daily' || raw === 'monthly') {
+    return raw;
+  }
+  return 'monthly';
+}
+
 export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayState {
   const routeRes = findAiRoute(resources);
   const routeSpec = asObj(routeRes?.spec);
@@ -579,10 +673,50 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
   const cachePlugin = plugins.find((p) => p.name === 'ai-cache');
   const guardrailsPlugin = plugins.find((p) => p.name === 'ai-guardrails');
   const usagePlugin = plugins.find((p) => p.name === 'ai-usage-tracker');
+  const auditPlugin = plugins.find((p) => p.name === 'ai-audit');
+
+  // Scan `ai-model-router` targets (`models`, `rules`, `default_targets`, `files_targets`, `batches_targets`)
+  // to resolve each provider's linked upstream when custom upstream slugs are used.
+  const routerCfg = asObj(routerPlugin?.config);
+  const providerUpstreamHint = new Map<string, string>();
+  const recordTargetHints = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      const to = asObj(item);
+      const prov = typeof to.provider === 'string' ? to.provider : '';
+      const upName = typeof to.upstream === 'string' ? to.upstream : '';
+      if (prov && upName && upstreamsByName.has(upName) && !providerUpstreamHint.has(prov)) {
+        providerUpstreamHint.set(prov, upName);
+      }
+    }
+  };
+  for (const entry of Object.values(asObj(routerCfg.models))) {
+    if (Array.isArray(entry)) {
+      recordTargetHints(entry);
+    } else if (entry && typeof entry === 'object') {
+      recordTargetHints(asObj(entry).targets);
+    }
+  }
+  if (Array.isArray(routerCfg.rules)) {
+    for (const r of routerCfg.rules) {
+      recordTargetHints(asObj(r).targets);
+    }
+  }
+  recordTargetHints(routerCfg.default_targets);
+  recordTargetHints(routerCfg.files_targets);
+  recordTargetHints(routerCfg.batches_targets);
 
   // Extract providers
   const providersMap = asObj(asObj(adapterPlugin?.config).providers);
-  const providers: AiProviderView[] = Object.entries(providersMap).map(([slug, raw]) => {
+  const providerEntries = Object.entries(providersMap);
+  const singleProviderRouteUpstream =
+    providerEntries.length === 1 &&
+    typeof routeSpec.upstream === 'string' &&
+    upstreamsByName.has(routeSpec.upstream)
+      ? routeSpec.upstream
+      : undefined;
+
+  const providers: AiProviderView[] = providerEntries.map(([slug, raw]) => {
     const cfg = asObj(raw);
     const presetRaw =
       typeof cfg.preset === 'string'
@@ -595,16 +729,31 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
     const preset = (AI_PROVIDER_PRESETS.some((p) => p.id === presetRaw)
       ? presetRaw
       : 'custom') as ProviderPresetId;
-    const presetMeta = getPresetMeta(preset);
-    const up = upstreamsByName.get(slug);
-    const baseUrl = up?.endpoints?.[0] || presetMeta.defaultBaseUrl;
+    const hintedUpstream = providerUpstreamHint.get(slug);
+    const up =
+      (hintedUpstream ? upstreamsByName.get(hintedUpstream) : undefined) ||
+      upstreamsByName.get(`ai-${slug}`) ||
+      upstreamsByName.get(slug) ||
+      (singleProviderRouteUpstream ? upstreamsByName.get(singleProviderRouteUpstream) : undefined);
+    const upstreamResolved = Boolean(up);
+    const baseUrl = up?.endpoints?.[0] || '';
     const authInfo = detectAuthSummary(cfg);
+    const dialect =
+      cfg.dialect === 'openai_compatible' ||
+      cfg.dialect === 'anthropic' ||
+      cfg.dialect === 'azure_openai' ||
+      cfg.dialect === 'gemini' ||
+      cfg.dialect === 'bedrock'
+        ? cfg.dialect
+        : undefined;
 
     return {
       slug,
       preset,
+      dialect,
       baseUrl,
-      upstreamName: up?.name || slug,
+      upstreamName: up?.name || hintedUpstream || `ai-${slug}`,
+      upstreamResolved,
       authKind: authInfo.kind,
       authSummary: authInfo.summary,
       keyRefs: authInfo.refs,
@@ -618,10 +767,7 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
   });
 
   // Extract models + rules
-  const routerCfg = asObj(routerPlugin?.config);
-  const defaultStrategy = (
-    typeof routerCfg.strategy === 'string' ? routerCfg.strategy : 'priority'
-  ) as 'priority' | 'weighted' | 'latency' | 'cost';
+  const defaultStrategy = normalizeStrategy(routerCfg.strategy ?? routerCfg.default_strategy, 'priority');
   const exposedModels = Array.isArray(routerCfg.exposed_models)
     ? routerCfg.exposed_models.map(String)
     : [];
@@ -634,16 +780,7 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
         name: alias,
         kind: 'alias',
         strategy: defaultStrategy,
-        targets: entry.map((t) => {
-          const to = asObj(t);
-          return {
-            provider: String(to.provider || ''),
-            upstream: String(to.upstream || to.provider || ''),
-            model: typeof to.model === 'string' ? to.model : undefined,
-            weight: typeof to.weight === 'number' ? to.weight : undefined,
-            capabilities: Array.isArray(to.capabilities) ? to.capabilities.map(String) : undefined,
-          };
-        }),
+        targets: entry.map(parseTargetSpecView),
       });
     } else if (entry && typeof entry === 'object') {
       const eo = asObj(entry);
@@ -651,17 +788,8 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
       models.push({
         name: alias,
         kind: 'alias',
-        strategy: (typeof eo.strategy === 'string' ? eo.strategy : defaultStrategy) as AiModelAliasView['strategy'],
-        targets: tArr.map((t) => {
-          const to = asObj(t);
-          return {
-            provider: String(to.provider || ''),
-            upstream: String(to.upstream || to.provider || ''),
-            model: typeof to.model === 'string' ? to.model : undefined,
-            weight: typeof to.weight === 'number' ? to.weight : undefined,
-            capabilities: Array.isArray(to.capabilities) ? to.capabilities.map(String) : undefined,
-          };
-        }),
+        strategy: normalizeStrategy(eo.strategy, defaultStrategy),
+        targets: tArr.map(parseTargetSpecView),
       });
     }
   }
@@ -675,16 +803,8 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
       models.push({
         name: pattern,
         kind: 'rule',
-        strategy: (typeof ro.strategy === 'string' ? ro.strategy : defaultStrategy) as AiModelAliasView['strategy'],
-        targets: tArr.map((t) => {
-          const to = asObj(t);
-          return {
-            provider: String(to.provider || ''),
-            upstream: String(to.upstream || to.provider || ''),
-            model: typeof to.model === 'string' ? to.model : undefined,
-            weight: typeof to.weight === 'number' ? to.weight : undefined,
-          };
-        }),
+        strategy: normalizeStrategy(ro.strategy, defaultStrategy),
+        targets: tArr.map(parseTargetSpecView),
       });
     }
   }
@@ -710,24 +830,63 @@ export function extractAiGatewayState(resources: TopologyResource[]): AiGatewayS
     rateLimitRpm: typeof rlCfg.rpm === 'number' ? rlCfg.rpm : 60,
     rateLimitTpm: typeof rlCfg.tpm === 'number' ? rlCfg.tpm : 100000,
     budgetEnabled: Boolean(budgetPlugin),
-    budgetWindow: (typeof budgetCfg.window === 'string' ? budgetCfg.window : 'monthly') as
-      | 'daily'
-      | 'weekly'
-      | 'monthly',
+    budgetWindow: normalizeTeamBudgetWindow(budgetCfg.window),
     budgetMode: (typeof budgetCfg.mode === 'string' ? budgetCfg.mode : 'hard') as 'hard' | 'soft',
     budgetDefaultUsd: typeof budgetCfg.default_limit_usd === 'number' ? budgetCfg.default_limit_usd : 100,
+    budgetSyncNamespace:
+      typeof budgetCfg.sync_namespace === 'string' ? budgetCfg.sync_namespace : 'ai.budgets',
+    pricingSyncNamespace:
+      typeof budgetCfg.pricing_sync_namespace === 'string'
+        ? budgetCfg.pricing_sync_namespace
+        : typeof routerCfg.pricing_sync_namespace === 'string'
+          ? routerCfg.pricing_sync_namespace
+          : 'ai.pricing',
     cacheEnabled: Boolean(cachePlugin),
     cacheTtlSecs: typeof cacheCfg.ttl_secs === 'number' ? cacheCfg.ttl_secs : 300,
     cacheStreaming: Boolean(cacheCfg.cache_streaming),
+    cacheMaxEntries: typeof cacheCfg.max_entries === 'number' ? cacheCfg.max_entries : 1000,
+    cacheSingleflight: cacheCfg.singleflight !== false,
+    cacheEndpoints: Array.isArray(cacheCfg.endpoints)
+      ? (cacheCfg.endpoints.map(String) as AiEndpointKind[])
+      : ['chat_completions', 'open_ai_responses', 'anthropic_messages', 'embeddings'],
+    cacheSemanticEnabled: Boolean(cacheCfg.semantic),
     guardrailsEnabled: Boolean(guardrailsPlugin),
     guardrailsPresets: Array.isArray(guardCfg.presets)
       ? guardCfg.presets.map(String)
       : ['pii', 'secrets', 'prompt_injection'],
-    guardrailsAction: (typeof guardCfg.action === 'string' ? guardCfg.action : 'redact') as
-      | 'redact'
-      | 'block'
-      | 'warn',
+    guardrailsDetectors: Array.isArray(guardCfg.detectors)
+      ? (guardCfg.detectors.map(String) as BuiltinDetector[])
+      : [],
+    guardrailsDirection: (
+      guardCfg.direction === 'request' ||
+      guardCfg.direction === 'response' ||
+      guardCfg.direction === 'both'
+        ? guardCfg.direction
+        : 'both'
+    ) as GuardrailDirection,
+    guardrailsAction: (
+      guardCfg.action === 'allow' ||
+      guardCfg.action === 'warn' ||
+      guardCfg.action === 'redact' ||
+      guardCfg.action === 'block'
+        ? guardCfg.action
+        : 'redact'
+    ) as GuardrailAction,
+    guardrailsRedactionMode: (
+      guardCfg.redaction_mode === 'mask' ||
+      guardCfg.redaction_mode === 'hash' ||
+      guardCfg.redaction_mode === 'partial'
+        ? guardCfg.redaction_mode
+        : 'mask'
+    ) as RedactionMode,
+    guardrailsStreamViolation: (
+      guardCfg.on_stream_violation === 'redact_and_stop' ||
+      guardCfg.on_stream_violation === 'abort'
+        ? guardCfg.on_stream_violation
+        : 'redact_and_stop'
+    ) as StreamViolationMode,
     usageTrackerEnabled: Boolean(usagePlugin),
+    auditEnabled: Boolean(auditPlugin),
   };
 
   return {
@@ -807,7 +966,7 @@ export function extractMcpGatewayState(resources: TopologyResource[]): McpGatewa
       : ['prompt_injection', 'private_key'],
     deniedTools: Array.isArray(guardCfg.denied_tools) ? guardCfg.denied_tools.map(String) : [],
     requireApprovalTools: Array.isArray(guardCfg.require_approval_tools)
-      ? guardCfg.require_approval_tools.map(String)
+      ? (guardCfg.require_approval_tools as McpApprovalRuleEntry[])
       : [],
     rateLimitEnabled: Boolean(rlPlugin),
     rpm: typeof rlCfg.rpm === 'number' ? rlCfg.rpm : 120,
@@ -858,7 +1017,8 @@ function sortPluginsCanonically(plugins: PluginSpec[], order: string[]): PluginS
 
 function upsertPlugin(plugins: PluginSpec[], name: string, config: Record<string, unknown>, order: string[]): PluginSpec[] {
   const next = plugins.filter((p) => p.name !== name);
-  next.push({ name, config });
+  const cleanConfig = (stripNullsFromValue(config) as Record<string, unknown> | undefined) ?? {};
+  next.push({ name, config: cleanConfig });
   return sortPluginsCanonically(next, order);
 }
 
@@ -870,6 +1030,7 @@ export interface UpsertAiProviderInput {
   slug: string;
   preset: ProviderPresetId;
   baseUrl: string;
+  upstreamName?: string;
   authKind: ProviderAuthKind;
   keyRefs: string[]; // `secret:...` or `env:...`
   awsAccessKeyRef?: string;
@@ -888,17 +1049,18 @@ export async function saveAiProvider(
   input: UpsertAiProviderInput
 ): Promise<void> {
   const cleanSlug = slugify(input.slug);
-  const existingUpstream = resources.find((r) => r.kind === 'upstream' && r.slug === cleanSlug);
+  const upstreamSlug = input.upstreamName?.trim() ? slugify(input.upstreamName) : cleanSlug;
+  const existingUpstream = resources.find((r) => r.kind === 'upstream' && r.slug === upstreamSlug);
   const existingUpSpec = asObj(existingUpstream?.spec);
 
   // 1. Upsert backing upstream pool
   await api.upsertResource(
     clusterSlug,
     'upstream',
-    cleanSlug,
+    upstreamSlug,
     {
       ...existingUpSpec,
-      name: cleanSlug,
+      name: upstreamSlug,
       endpoints: [input.baseUrl.trim()],
       connect_timeout_ms:
         typeof existingUpSpec.connect_timeout_ms === 'number'
@@ -947,7 +1109,7 @@ export async function saveAiProvider(
         id: 'ai-gateway',
         path_prefix: '/v1',
         methods: ['GET', 'POST'],
-        upstream: cleanSlug,
+        upstream: upstreamSlug,
         max_body_bytes: 2097152,
         response_headers_timeout_ms: 60000,
         idle_chunk_timeout_ms: 30000,
@@ -991,7 +1153,7 @@ export async function saveAiProvider(
     ) {
       existingRules.push({
         pattern: presetMeta.defaultModelPattern,
-        targets: [{ provider: cleanSlug, upstream: cleanSlug }],
+        targets: [{ provider: cleanSlug, upstream: upstreamSlug }],
       });
     }
     if (presetMeta.popularModels[0] && !existingExposed.includes(presetMeta.popularModels[0])) {
@@ -1000,7 +1162,7 @@ export async function saveAiProvider(
     // If router has zero models & zero rules (e.g. Ollama/Custom), create a clean default alias
     if (Object.keys(existingModels).length === 0 && existingRules.length === 0) {
       const modelId = presetMeta.popularModels[0] || 'default';
-      existingModels[cleanSlug] = [{ provider: cleanSlug, upstream: cleanSlug, model: modelId }];
+      existingModels[cleanSlug] = [{ provider: cleanSlug, upstream: upstreamSlug, model: modelId }];
     }
   }
 
@@ -1035,7 +1197,7 @@ export async function saveAiProvider(
   }
 
   routeSpec.plugins = plugins;
-  if (!routeSpec.upstream) routeSpec.upstream = cleanSlug;
+  if (!routeSpec.upstream) routeSpec.upstream = upstreamSlug;
 
   await api.upsertResource(clusterSlug, 'route', aiRoute?.slug || 'ai-gateway', routeSpec, {
     etag: aiRoute?.etag,
@@ -1047,7 +1209,14 @@ export async function deleteAiProvider(
   resources: TopologyResource[],
   providerSlug: string
 ): Promise<void> {
+  const aiState = extractAiGatewayState(resources);
+  const removedProviderView = aiState.providers.find((p) => p.slug === providerSlug);
+  const resolvedUpstreamSlug = removedProviderView?.upstreamResolved
+    ? removedProviderView.upstreamName
+    : undefined;
+
   const aiRoute = findAiRoute(resources);
+  const stillReferencedUpstreams = new Set<string>();
   if (aiRoute) {
     const routeSpec: RouteSpec = { ...(asObj(aiRoute.spec) as RouteSpec) };
     let plugins = asPlugins(routeSpec);
@@ -1062,17 +1231,27 @@ export async function deleteAiProvider(
     } else {
       // Clean targets referencing removed provider
       const routerCfg = asObj(plugins.find((p) => p.name === 'ai-model-router')?.config);
+      const recordTargetUpstream = (t: unknown) => {
+        const u = asObj(t).upstream;
+        if (typeof u === 'string' && u) stillReferencedUpstreams.add(u);
+      };
       const nextModels: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(asObj(routerCfg.models))) {
         if (Array.isArray(v)) {
           const kept = v.filter((t) => String(asObj(t).provider) !== providerSlug);
-          if (kept.length > 0) nextModels[k] = kept;
+          if (kept.length > 0) {
+            nextModels[k] = kept;
+            kept.forEach(recordTargetUpstream);
+          }
         } else if (v && typeof v === 'object') {
           const vo = asObj(v);
           const kept = (Array.isArray(vo.targets) ? vo.targets : []).filter(
             (t) => String(asObj(t).provider) !== providerSlug
           );
-          if (kept.length > 0) nextModels[k] = { ...vo, targets: kept };
+          if (kept.length > 0) {
+            nextModels[k] = { ...vo, targets: kept };
+            kept.forEach(recordTargetUpstream);
+          }
         }
       }
       const nextRules = (Array.isArray(routerCfg.rules) ? routerCfg.rules : [])
@@ -1081,7 +1260,11 @@ export async function deleteAiProvider(
           const kept = (Array.isArray(ro.targets) ? ro.targets : []).filter(
             (t) => String(asObj(t).provider) !== providerSlug
           );
-          return kept.length > 0 ? { ...ro, targets: kept } : null;
+          if (kept.length > 0) {
+            kept.forEach(recordTargetUpstream);
+            return { ...ro, targets: kept };
+          }
+          return null;
         })
         .filter(Boolean);
 
@@ -1098,8 +1281,18 @@ export async function deleteAiProvider(
         AI_PLUGIN_ORDER
       );
       routeSpec.plugins = plugins;
-      if (routeSpec.upstream === providerSlug) {
-        routeSpec.upstream = remainingSlugs[0];
+      const nextFallbackUpstream =
+        aiState.providers.find((p) => p.slug === remainingSlugs[0] && p.upstreamResolved)
+          ?.upstreamName ||
+        (resources.some((r) => r.kind === 'upstream' && r.slug === `ai-${remainingSlugs[0]}`)
+          ? `ai-${remainingSlugs[0]}`
+          : remainingSlugs[0]);
+      if (
+        routeSpec.upstream === providerSlug ||
+        routeSpec.upstream === `ai-${providerSlug}` ||
+        (resolvedUpstreamSlug && routeSpec.upstream === resolvedUpstreamSlug)
+      ) {
+        routeSpec.upstream = nextFallbackUpstream;
       }
       await api.upsertResource(clusterSlug, 'route', aiRoute.slug, routeSpec, {
         etag: aiRoute.etag,
@@ -1107,8 +1300,12 @@ export async function deleteAiProvider(
     }
   }
 
-  const upstream = resources.find((r) => r.kind === 'upstream' && r.slug === providerSlug);
-  if (upstream) {
+  const candidateSlug = resolvedUpstreamSlug || `ai-${providerSlug}`;
+  const upstream =
+    resources.find((r) => r.kind === 'upstream' && r.slug === candidateSlug) ||
+    resources.find((r) => r.kind === 'upstream' && r.slug === `ai-${providerSlug}`) ||
+    resources.find((r) => r.kind === 'upstream' && r.slug === providerSlug);
+  if (upstream && !stillReferencedUpstreams.has(upstream.slug)) {
     await api.deleteResource(clusterSlug, 'upstream', upstream.slug, upstream.etag);
   }
 }
@@ -1142,8 +1339,19 @@ export async function saveAiModelEntry(
       upstream: t.upstream || t.provider,
     };
     if (t.model?.trim()) out.model = t.model.trim();
+    if (t.endpoint_override?.trim()) out.endpoint_override = t.endpoint_override.trim();
     if (t.weight && t.weight > 1) out.weight = t.weight;
     if (t.capabilities && t.capabilities.length > 0) out.capabilities = t.capabilities;
+    if (typeof t.context_window === 'number' && t.context_window > 0) out.context_window = t.context_window;
+    if (typeof t.max_output_tokens === 'number' && t.max_output_tokens > 0) out.max_output_tokens = t.max_output_tokens;
+    if (t.zdr) out.zdr = true;
+    if (t.regions && t.regions.length > 0) out.regions = t.regions;
+    if (t.tags && t.tags.length > 0) out.tags = t.tags;
+    if (typeof t.upstream_rpm === 'number' && t.upstream_rpm > 0) out.upstream_rpm = t.upstream_rpm;
+    if (typeof t.upstream_tpm === 'number' && t.upstream_tpm > 0) out.upstream_tpm = t.upstream_tpm;
+    if (typeof t.ttft_timeout_ms === 'number' && t.ttft_timeout_ms > 0) out.ttft_timeout_ms = t.ttft_timeout_ms;
+    if (t.default_params && Object.keys(t.default_params).length > 0) out.default_params = t.default_params;
+    if (t.override_params && Object.keys(t.override_params).length > 0) out.override_params = t.override_params;
     return out;
   });
 
@@ -1242,11 +1450,12 @@ export async function saveAiProtection(
       plugins,
       'ai-guardrails',
       {
-        direction: 'both',
-        redaction_mode: 'mask',
-        on_stream_violation: 'redact_and_stop',
         ...existing,
+        direction: next.guardrailsDirection || 'both',
+        redaction_mode: next.guardrailsRedactionMode || 'mask',
+        on_stream_violation: next.guardrailsStreamViolation || 'redact_and_stop',
         presets: next.guardrailsPresets.length > 0 ? next.guardrailsPresets : ['pii', 'secrets'],
+        ...(next.guardrailsDetectors.length > 0 ? { detectors: next.guardrailsDetectors } : {}),
         action: next.guardrailsAction,
       },
       AI_PLUGIN_ORDER
@@ -1267,6 +1476,9 @@ export async function saveAiProtection(
         ...existing,
         ttl_secs: Math.max(1, next.cacheTtlSecs),
         cache_streaming: next.cacheStreaming,
+        max_entries: Math.max(1, next.cacheMaxEntries || 1000),
+        singleflight: next.cacheSingleflight,
+        ...(next.cacheEndpoints.length > 0 ? { endpoints: next.cacheEndpoints } : {}),
       },
       AI_PLUGIN_ORDER
     );
@@ -1294,7 +1506,7 @@ export async function saveAiProtection(
     plugins = removePlugin(plugins, 'ai-token-rate-limit');
   }
 
-  // 5. ai-budget
+  // 5. ai-budget (wired to Channel 2 `ai.budgets` & `ai.pricing`)
   if (next.budgetEnabled) {
     const existing = asObj(plugins.find((p) => p.name === 'ai-budget')?.config);
     plugins = upsertPlugin(
@@ -1305,6 +1517,8 @@ export async function saveAiProtection(
         soft_warning_ratio: 0.8,
         use_builtin_pricing: true,
         ...existing,
+        sync_namespace: next.budgetSyncNamespace || 'ai.budgets',
+        pricing_sync_namespace: next.pricingSyncNamespace || 'ai.pricing',
         window: next.budgetWindow,
         mode: next.budgetMode,
         default_limit_usd: Math.max(0.01, next.budgetDefaultUsd),
@@ -1344,6 +1558,19 @@ export async function saveAiProtection(
     );
   } else {
     plugins = removePlugin(plugins, 'ai-usage-tracker');
+  }
+
+  // 8. ai-audit (preserved when present or toggled)
+  if (next.auditEnabled) {
+    const existing = asObj(plugins.find((p) => p.name === 'ai-audit')?.config);
+    plugins = upsertPlugin(
+      plugins,
+      'ai-audit',
+      { ...existing },
+      AI_PLUGIN_ORDER
+    );
+  } else {
+    plugins = removePlugin(plugins, 'ai-audit');
   }
 
   routeSpec.plugins = sortPluginsCanonically(plugins, AI_PLUGIN_ORDER);
@@ -1596,5 +1823,28 @@ export async function saveMcpProtection(
   }
 
   routeSpec.plugins = sortPluginsCanonically(plugins, MCP_PLUGIN_ORDER);
+  if (!Array.isArray(routeSpec.methods) || routeSpec.methods.length === 0) {
+    routeSpec.methods = ['GET', 'POST', 'DELETE'];
+  }
   await api.upsertResource(clusterSlug, 'route', mcpRoute.slug, routeSpec, { etag: mcpRoute.etag });
+}
+
+/**
+ * Ensures `mcp-auth` and `mcp-telemetry` are provisioned on the `mcp-gateway`
+ * route after creating the first MCP server via `/api/v1/clusters/{c}/mcp/servers/{slug}`.
+ */
+export async function ensureMcpDefaultPlugins(clusterSlug: string): Promise<boolean> {
+  const freshResources = await api.listResources(clusterSlug);
+  const mcpRoute = findMcpRoute(freshResources);
+  if (!mcpRoute) return false;
+  const state = extractMcpGatewayState(freshResources);
+  if (state.protection.authEnabled && state.protection.telemetryEnabled) {
+    return false;
+  }
+  await saveMcpProtection(clusterSlug, freshResources, {
+    ...state.protection,
+    authEnabled: true,
+    telemetryEnabled: true,
+  });
+  return true;
 }

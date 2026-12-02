@@ -1,14 +1,14 @@
 # RFC 0027: `shunt-console` — Unified Fleet Observability, Trace Explorer & Audit Center
 
-- **Status:** Draft
-- **Crates / Directories:** `console/crates/shunt-console-core`, `console/crates/shunt-console-api`, `console/web`, `shunt-config`
+- **Status:** Implemented
+- **Crates / Directories:** `console/crates/shunt-console-core`, `console/crates/shunt-console-api`, `console/web`, `shunt-config`, `shunt-mcp`, `shunt-plugins`, `shunt-engine`
 - **Depends On:** [RFC 0023](./0023-shunt-console-architecture-and-control-plane.md), [RFC 0011](./0011-otlp-observability-and-ai-cache.md), [RFC 0012](./0012-admin-inspector-ui.md), [RFC 0015](./0015-guardrails-audit-and-webhooks.md)
 
 ## 1. Summary
 
 This RFC specifies **Pillar E (Unified Fleet Observability, Trace Explorer & Audit Center)** of `shunt-console`. It graduates Shunt's single-node in-memory Admin Inspector UI ([RFC 0012](./0012-admin-inspector-ui.md)) into a **fleet-wide, persistent, cross-pillar observability and compliance hub** spanning HTTP API, AI Gateway, and MCP Agentic traffic—without adding a single custom telemetry protocol to `shunt-engine`.
 
-`shunt-console` embeds native **OTLP/HTTP JSON (`/ingest/v1/traces`)** and **Structured Audit (`/ingest/v1/audit`)** receivers, stores bounded recent traces + pre-aggregated metrics rollups in SQLite/Postgres out of the box, supports **optional ClickHouse / upstream OTLP forwarding** for high-volume fleets, correlates multi-step **AI + MCP agent sessions** via W3C `traceparent`, and maintains a **hash-chained immutable Admin Audit Log** with SIEM export.
+`shunt-console` embeds native **OTLP/HTTP JSON (`/ingest/v1/traces`)** and **Structured Audit (`/ingest/v1/audit`)** receivers, stores bounded recent traces + pre-aggregated metrics rollups in SQLite/Postgres out of the box, correlates multi-step **AI + MCP agent sessions** via W3C `traceparent`, and maintains a **hash-chained immutable Admin Audit Log** *(with optional ClickHouse storage, upstream OTLP forwarding, and SIEM export deferred to Future Work / out of scope in v1)*.
 
 ## 2. Motivation
 
@@ -22,10 +22,10 @@ During production incidents, security audits, or agent debugging, teams running 
 
 ### Goals
 - **Zero new data-plane telemetry protocols:** Reuse Shunt's existing non-blocking `otel-trace` OTLP/HTTP JSON exporter ([RFC 0011](./0011-otlp-observability-and-ai-cache.md)), `ai-audit` webhook sink ([RFC 0015](./0015-guardrails-audit-and-webhooks.md)), and `mcp-telemetry` structured audit events.
-- **Batteries-included default + scale-out escape hatch:** Works zero-config with SQLite/Postgres (bounded retention + automatic TTL pruning + hourly/daily rollups), with pluggable **ClickHouse** storage and **OTLP Tee/Forwarding** to external collectors (Langfuse, Arize Phoenix, Jaeger, Tempo, Datadog).
+- **Batteries-included default + scale-out design:** Works zero-config with SQLite/Postgres (bounded retention + automatic TTL pruning + hourly/daily rollups), with a storage/export seam enabling future **ClickHouse** storage and **OTLP Tee/Forwarding** to external collectors *(deferred to Future Work / out of scope in v1)*.
 - **Fleet-wide Trace Waterfall Explorer:** Filterable search + live tail across HTTP API, AI, and MCP requests, preserving Shunt's signature per-hook microsecond waterfall (matching [RFC 0012](./0012-admin-inspector-ui.md)).
 - **Cross-pillar Agent Session Correlation:** Stitch `shunt-ai` LLM turns and `shunt-mcp` tool calls sharing a W3C `trace_id` or `x-shunt-session-id` / `Mcp-Session-Id` into one end-to-end execution timeline.
-- **Tamper-evident Admin Audit Log & Security Audit Center:** Hash-chained immutable record of all control-plane writes + searchable data-plane security events + SIEM webhook/JSONL export.
+- **Tamper-evident Admin Audit Log & Security Audit Center:** Hash-chained immutable record of all control-plane writes + searchable data-plane security events *(SIEM webhook/JSONL export deferred to Future Work / out of scope in v1)*.
 - **Privacy-by-default:** Store redacted metadata, token counts, costs, and SHA-256 argument/prompt fingerprints by default; full payload capture is strictly opt-in, cluster-scoped, and encrypted at rest.
 
 ### Non-Goals
@@ -48,10 +48,9 @@ During production incidents, security audits, or agent debugging, teams running 
                                    Bounded Async Ingest Queue
                                    (isolated tokio worker pool;
                                     separate from Channel 1/2!)
-                                    ├──▶ Storage Backend (SQLite / Postgres / ClickHouse)
+                                    ├──▶ Storage Backend (SQLite / Postgres; ClickHouse future)
                                     ├──▶ Live Tail Fanout (filtered browser SSE)
-                                    ├──▶ Rollup & Alert Evaluator
-                                    └──▶ Optional OTLP / SIEM Forwarders
+                                    └──▶ Rollup Evaluator (Future Work: OTLP / SIEM / Alerts)
 ```
 
 **Critical Isolation Invariant:** Ingestion runs on a bounded channel with dedicated worker tasks and separate DB connection pool limits so a 50k RPS trace spike can shed/sample ingest load (`429`/adaptive tail-sampling) without ever starving Channel 1 topology sync, Channel 2 key revocations, or Channel 3 MCP approvals.
@@ -69,11 +68,11 @@ To stay fast on SQLite/Postgres without unbounded disk growth, `shunt-console` u
      Exact counts, latency histogram buckets (for accurate fleet-wide p50/p95/p99 across nodes), error rates, token/cost totals, cache hit rates, and MCP tool counts.
    - Background compactor prunes expired partitions/rows incrementally (zero long table locks).
 
-2. **Scale-Out Backend (`ClickHouseTelemetryStore`, optional):**
-   - Enabled via `--telemetry-clickhouse-url https://...` for high-throughput production fleets (>1,000 req/s sustained trace capture) requiring 30–365 day raw trace search.
+2. **Scale-Out Backend (`ClickHouseTelemetryStore`) *(deferred to Future Work / out of scope in v1)*:**
+   - Future scale-out storage backend for high-throughput production fleets (>1,000 req/s sustained trace capture) requiring 30–365 day raw trace search (see `## 7. Future Work`).
 
-3. **Upstream OTLP Forwarding (Tee):**
-   - Configurable per cluster: forward raw OTLP/HTTP spans asynchronously to external endpoints (e.g., Langfuse, Arize Phoenix, Grafana Tempo, Jaeger, Honeycomb, Datadog) with optional head/tail sampling rules (e.g., store 100% of errors, guardrail hits, and slow requests in `shunt-console`, forward 100% to Tempo).
+3. **Upstream OTLP Forwarding (Tee) *(deferred to Future Work / out of scope in v1)*:**
+   - Future per-cluster asynchronous forwarding of raw OTLP/HTTP spans to external collectors (e.g., Langfuse, Arize Phoenix, Grafana Tempo, Jaeger, Honeycomb, Datadog) with head/tail sampling rules (see `## 7. Future Work`).
 
 ### 4.3 Unified Fleet Trace Explorer & Agent Timeline (`console/web`)
 
@@ -115,15 +114,15 @@ CREATE TABLE admin_audit_log (
 ```
 
 - **Integrity Verification:** `GET /api/v1/audit/admin:verify` (and `shunt-console audit verify`) walks the hash chain and confirms zero tampering or gaps.
-- **SIEM Export:** Real-time webhook / Splunk HEC / Datadog Logs streaming + scheduled S3-compatible JSONL archival.
+- **SIEM Export *(deferred to Future Work / out of scope in v1)*:** Real-time webhook / Splunk HEC / Datadog Logs streaming + scheduled S3-compatible JSONL archival.
 
-### 4.5 Golden-Signal Dashboards & Alerting
+### 4.5 Golden-Signal Dashboards
 
 - **Unified Overview Dashboard:** Filterable by cluster & time range (`15m`, `1h`, `24h`, `7d`, `30d`), displaying:
   - **HTTP API:** RPS, p50/p95/p99 latency, upstream TTFB, 4xx/5xx error rate, top slow routes.
   - **AI Gateway:** Token throughput (input/output/cached), TTFT p95, provider failover & cooldown rate, `ai-cache` hit ratio & cost saved, active spend vs. budgets.
   - **MCP Gateway:** `tools/call` RPS, tool error rate, pending/approved/denied human approvals, loop-breaker trips, active kill-switches.
-- **Built-in Alert Rules:** Declarative rules evaluated against 1-minute rollups and security events (e.g., cluster 5xx > 2%, node drifted > 5m, budget burn > 80%, MCP loop-breaker spike, pending approval waiting > 2m), dispatched to Slack, PagerDuty, or generic webhooks with deduplication and cooldown windows.
+- **Built-in Alert Rules *(deferred to Future Work / out of scope in v1)*:** Declarative rules evaluated against 1-minute rollups and security events dispatched to Slack, PagerDuty, or generic webhooks with deduplication and cooldown windows.
 
 ### 4.6 REST API Endpoints (Summary)
 
@@ -136,8 +135,6 @@ CREATE TABLE admin_audit_log (
   - `GET /api/v1/clusters/{cluster}/traces/stream` (live filtered SSE tail)
   - `GET /api/v1/clusters/{cluster}/metrics/summary` & `/timeseries`
   - `GET /api/v1/audit/security`, `GET /api/v1/audit/admin`, `GET /api/v1/audit/admin:verify`
-  - `GET|PUT|DELETE /api/v1/orgs/{org}/alert-rules/{slug}`
-  - `GET|PUT|DELETE /api/v1/orgs/{org}/siem-sinks/{slug}`
 
 ## 5. Alternatives Considered & Rejected
 
@@ -157,6 +154,10 @@ CREATE TABLE admin_audit_log (
 
 ## 7. Future Work
 
+- **ClickHouse Scale-Out Storage (`ClickHouseTelemetryStore`):** Optional `--telemetry-clickhouse-url` backend for >1,000 req/s sustained raw trace capture and 30–365 day retention.
+- **Upstream OTLP Forwarding (Tee):** Per-cluster asynchronous OTLP/HTTP forwarding with head/tail sampling to external collectors (Langfuse, Arize Phoenix, Grafana Tempo, Jaeger, Honeycomb, Datadog).
+- **SIEM / S3 JSONL Export Sinks:** Real-time webhook / Splunk HEC / Datadog Logs streaming and scheduled S3-compatible JSONL archival (`GET|PUT|DELETE /api/v1/orgs/{org}/siem-sinks/{slug}`).
+- **Declarative Alert Rules & External Notification Sinks:** Rollup/security-event alert rules (`GET|PUT|DELETE /api/v1/orgs/{org}/alert-rules/{slug}`) dispatching to Slack, PagerDuty, or generic webhooks with deduplication and cooldown windows.
 - **Prometheus Remote-Write Receiver:** Optional ingestion of full `shunt_*` Prometheus metric series for deployments without a standalone Prometheus server.
 - **Anomaly Detection on Latency & Token Spend:** Automated seasonal baseline alerting per route, model, and MCP server.
 - **Compliance Evidence Packs:** One-click signed ZIP/PDF export bundling active policies, RBAC bindings, MCP approval histories, and verified admin audit hash-chains for SOC 2 / ISO 27001 audits.

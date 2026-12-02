@@ -21,6 +21,9 @@ pub enum ConsoleError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("gone: {0}")]
+    Gone(String),
+
     #[error(
         "precondition failed: resource changed (expected ETag `{expected}`, actual `{actual}`)"
     )]
@@ -34,6 +37,12 @@ pub enum ConsoleError {
 
     #[error("bad request: {0}")]
     BadRequest(String),
+
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
 
     #[error("validation failed: {message}")]
     Validation {

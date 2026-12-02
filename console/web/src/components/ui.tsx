@@ -100,7 +100,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastContext.Provider value={{ push }}>
       {children}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none">
+      <div className="fixed bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 flex flex-col gap-2 sm:max-w-md pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -287,14 +287,19 @@ export function TagPill({
   dot,
   mono = false,
   brand = false,
+  title,
 }: {
   children: React.ReactNode;
   dot?: DotColor;
   mono?: boolean;
   brand?: boolean;
+  title?: string;
 }) {
   return (
-    <span className={`tag-pill ${brand ? 'tag-pill-brand' : ''} ${mono ? 'mono text-[11.5px]' : ''}`}>
+    <span
+      className={`tag-pill ${brand ? 'tag-pill-brand' : ''} ${mono ? 'mono text-[11.5px]' : ''}`}
+      title={title}
+    >
       {dot && (
         <span
           className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
@@ -393,7 +398,7 @@ export function FeatureToggleRow({
 }) {
   return (
     <div style={{ borderBottom: '1px solid var(--border-row)' }} className="last:border-b-0">
-      <div className="flex items-center justify-between gap-4 px-6 py-4">
+      <div className="flex items-center justify-between gap-4 px-4 sm:px-6 py-4">
         <div className="flex items-start gap-3.5 min-w-0">
           <div className="icon-tile mt-0.5">{icon}</div>
           <div className="min-w-0">
@@ -412,7 +417,7 @@ export function FeatureToggleRow({
       </div>
       {checked && children && (
         <div
-          className="px-6 pb-5 pt-3 ml-[44px]"
+          className="px-4 sm:px-6 pb-5 pt-3 sm:ml-[44px]"
           style={{ borderTop: '1px dashed var(--border-row)' }}
         >
           {children}
@@ -526,6 +531,9 @@ export function Modal({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={`w-full ${maxWidth} max-h-[88vh] flex flex-col overflow-hidden shadow-2xl`}
         style={{
           background: 'var(--sheet)',
@@ -595,6 +603,9 @@ export function Drawer({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={`w-full ${widthClass} h-full flex flex-col shadow-2xl overflow-hidden`}
         style={{
           background: 'var(--sheet)',

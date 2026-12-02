@@ -9,20 +9,44 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shunt_config::{PluginDescriptor, PluginPack, PluginSchemaRegistry};
 use shunt_console_core::{
-    AdminAuditEntry, ApiTokenMeta, AuditChainVerification, BootstrapTokenMeta, Cluster,
-    ConsoleError, ControlEvent, ControlStateItem, CreateApiTokenInput, CreateBootstrapTokenInput,
-    CreateClusterInput, CreateOidcProviderInput, CreateOrgInput, CreateUserInput, CreatedApiToken,
-    CreatedBootstrapToken, DiagnosticItem, InitialBootstrapInput, InitialBootstrapResult,
-    NamespaceStateSummary, NodeRecord, OidcProviderRecord, Organization, Permission,
-    PublishRevisionInput, Role, RoleBinding, SecretMeta, SystemStatus, Team, TopologyResource,
-    TopologyResourceKind, TopologyRevision, UpsertResourceInput, UpsertSecretInput, UserSummary,
-    ValidateDraftResult, authorize, generate_secret_token, sha256_hex,
+    AdminAuditEntry, AiBudgetMutationResult, AiBudgetRecord, AiGoldenSignalsDto, AiModelAliasDto,
+    AiModelsListResponse, AiPricingMutationResult, AiPricingOverride, AiProviderDto,
+    AiStudioPluginResponse, AiUsageEventRecord, AiVirtualKey, ApiTokenMeta, AuditChainVerification,
+    BootstrapTokenMeta, BulkUpsertPricingInput, CatalogPricingEntry, Cluster, ConsoleError,
+    ControlEvent, ControlStateItem, ConvergenceStatus, CreateApiTokenInput,
+    CreateBootstrapTokenInput, CreateClusterInput, CreateMcpKillSwitchInput,
+    CreateOidcProviderInput, CreateOrgInput, CreateUserInput, CreateVirtualKeyInput,
+    CreatedApiToken, CreatedBootstrapToken, CreatedVirtualKey, DiagnosticItem, DiffChangeKind,
+    DiffSummary, ExtractedSecretRef, FinopsBreakdownRow, FinopsExportJson, FinopsSummary,
+    FinopsTimeseriesBucket, GuardrailTestRequest, GuardrailTestResponse, HttpGoldenSignalsDto,
+    ImportPricingInput, ImportPricingResult, ImportTomlInput, ImportTomlResult,
+    InitialBootstrapInput, InitialBootstrapResult, McpAgentAcl, McpAgentMutationResult,
+    McpApprovalDecisionInput, McpApprovalDecisionResult, McpApprovalRecord, McpCatalogEntry,
+    McpGoldenSignalsDto, McpIncidentRecord, McpKillSwitchMutationResult, McpKillSwitchRecord,
+    McpPolicyFindingDto, McpPolicyTestRequest, McpPolicyTestResponse, McpServerDto,
+    MetricsSummaryDto, MetricsTimeseriesPointDto, MetricsTimeseriesResponse, NamespaceStateSummary,
+    NodeRecord, OidcProviderRecord, Organization, Permission, PlaygroundExecutionInspector,
+    PlaygroundRunRequest, PlaygroundRunResponse, PlaygroundSingleResult, PlaygroundTargetInput,
+    PricingCatalogResponse, PublishRevisionInput, RecordMcpIncidentInput, ResolveMcpIncidentInput,
+    ResourceDiffItem, RevisionDiffResult, RevokeVirtualKeyResult, Role, RoleBinding,
+    RotateVirtualKeyInput, RotateVirtualKeyResult, SecretMeta, SecurityAuditEventRecord,
+    SecurityAuditPage, SimulateClusterInput, SimulateOutputDto, SimulateShadowWarningDto,
+    SimulatedPluginStepDto, SlowRouteDto, StructuredDiff, SystemStatus, Team, TopologyResource,
+    TopologyResourceKind, TopologyRevision, TraceCorrelationResponse, TraceHookSpanDto,
+    TraceRecordDto, TraceSearchPage, TraceSessionTotalsDto, TraceSpanEventDto, UpdateClusterInput,
+    UpdateMcpCatalogRiskInput, UpdateVirtualKeyInput, UpsertAiBudgetInput, UpsertMcpAgentInput,
+    UpsertResourceInput, UpsertSecretInput, UpsertTeamInput, UserSummary, ValidateDraftResult,
+    authorize, compute_routes_collection_etag, generate_secret_token, sha256_hex,
 };
 use shunt_plugin_sdk::{HttpClient, HttpRequest};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::AppState;
+use crate::api_ai::{self, BulkUpsertPricingResponse, UpdateVirtualKeyResponse};
+use crate::api_mcp;
+use crate::api_telemetry;
 use crate::auth::{
     AuthPrincipal, SESSION_COOKIE_NAME, build_session_cookie, clear_session_cookie,
     extract_if_match,
@@ -39,14 +63,20 @@ use crate::problem::{ApiError, ProblemDetails};
     paths(
         get_system_status,
         setup_bootstrap,
+        list_plugin_schemas,
         login,
         logout,
         get_me,
         list_orgs,
         create_org,
+        list_teams,
+        get_team,
+        upsert_team,
+        delete_team,
         list_org_clusters,
         create_cluster,
         get_cluster,
+        update_cluster,
         list_cluster_nodes,
         update_node_labels,
         delete_node,
@@ -54,14 +84,39 @@ use crate::problem::{ApiError, ProblemDetails};
         create_bootstrap_token,
         revoke_bootstrap_token,
         list_topology_resources,
+        get_topology_resource,
         upsert_topology_resource,
         delete_topology_resource,
+        list_listeners,
+        get_listener,
+        upsert_listener,
+        delete_listener,
+        list_upstreams,
+        get_upstream,
+        upsert_upstream,
+        delete_upstream,
+        list_route_groups,
+        get_route_group,
+        upsert_route_group,
+        delete_route_group,
+        list_routes,
+        get_route,
+        upsert_route,
+        delete_route,
+        reorder_routes,
+        list_global_plugins,
+        get_global_plugin,
+        upsert_global_plugin,
+        delete_global_plugin,
         validate_cluster_draft,
         import_cluster_toml,
+        simulate_cluster,
         list_revisions,
         get_revision,
         publish_revision,
+        promote_revision,
         rollback_revision,
+        diff_revisions,
         export_revision_toml,
         list_state_namespaces,
         get_namespace_state,
@@ -82,11 +137,86 @@ use crate::problem::{ApiError, ProblemDetails};
         delete_oidc_provider,
         list_admin_audit,
         verify_admin_audit,
+        // RFC 0025 AI Governance, Virtual Keys, FinOps & Studio
+        api_ai::list_virtual_keys,
+        api_ai::create_virtual_key,
+        api_ai::get_virtual_key,
+        api_ai::update_virtual_key,
+        api_ai::delete_virtual_key,
+        api_ai::rotate_virtual_key,
+        api_ai::revoke_virtual_key,
+        api_ai::list_ai_budgets,
+        api_ai::upsert_org_ai_budget,
+        api_ai::delete_org_ai_budget,
+        api_ai::upsert_team_ai_budget,
+        api_ai::delete_team_ai_budget,
+        api_ai::list_ai_pricing,
+        api_ai::bulk_upsert_ai_pricing,
+        api_ai::upsert_ai_pricing_model,
+        api_ai::delete_ai_pricing_model,
+        api_ai::import_ai_pricing,
+        api_ai::list_ai_providers,
+        api_ai::get_ai_provider,
+        api_ai::upsert_ai_provider,
+        api_ai::delete_ai_provider,
+        api_ai::list_ai_models,
+        api_ai::get_ai_model,
+        api_ai::upsert_ai_model,
+        api_ai::delete_ai_model,
+        api_ai::get_ai_routing,
+        api_ai::upsert_ai_routing,
+        api_ai::get_ai_cache,
+        api_ai::upsert_ai_cache,
+        api_ai::delete_ai_cache,
+        api_ai::get_ai_guardrails,
+        api_ai::upsert_ai_guardrails,
+        api_ai::delete_ai_guardrails,
+        api_ai::test_ai_guardrails,
+        api_ai::run_ai_playground,
+        api_ai::get_finops_summary,
+        api_ai::get_finops_timeseries,
+        api_ai::get_finops_breakdown,
+        api_ai::get_finops_events,
+        api_ai::export_finops_csv,
+        api_ai::export_finops_json,
+        // RFC 0026 MCP Governance, Catalog, Agent ACLs, Approvals, Kill-Switch & Incidents
+        api_mcp::list_mcp_servers,
+        api_mcp::get_mcp_server,
+        api_mcp::upsert_mcp_server,
+        api_mcp::delete_mcp_server,
+        api_mcp::list_mcp_catalog,
+        api_mcp::update_mcp_catalog_risk,
+        api_mcp::list_mcp_agents,
+        api_mcp::get_mcp_agent,
+        api_mcp::upsert_mcp_agent,
+        api_mcp::delete_mcp_agent,
+        api_mcp::test_mcp_policy,
+        api_mcp::list_mcp_approvals,
+        api_mcp::stream_mcp_approvals,
+        api_mcp::get_mcp_approval,
+        api_mcp::approve_mcp_approval,
+        api_mcp::deny_mcp_approval,
+        api_mcp::list_mcp_kill_switches,
+        api_mcp::create_mcp_kill_switch,
+        api_mcp::delete_mcp_kill_switch,
+        api_mcp::delete_mcp_kill_switch_query,
+        api_mcp::list_mcp_incidents,
+        api_mcp::create_mcp_incident,
+        api_mcp::resolve_mcp_incident,
+        // RFC 0027 Observability, Trace Explorer, Security Audit & Golden-Signal Metrics
+        api_telemetry::search_traces,
+        api_telemetry::stream_traces,
+        api_telemetry::get_trace_detail,
+        api_telemetry::get_metrics_summary,
+        api_telemetry::get_metrics_timeseries,
+        api_telemetry::list_security_audit,
     ),
     components(schemas(
         ProblemDetails,
         DiagnosticItem,
         SystemStatus,
+        PluginPackDto,
+        PluginDescriptorDto,
         InitialBootstrapInput,
         InitialBootstrapResult,
         LoginRequest,
@@ -94,6 +224,7 @@ use crate::problem::{ApiError, ProblemDetails};
         Organization,
         CreateOrgInput,
         Team,
+        UpsertTeamInput,
         UserSummary,
         UserWithRoles,
         CreateUserInput,
@@ -107,6 +238,7 @@ use crate::problem::{ApiError, ProblemDetails};
         CreateOidcProviderInput,
         Cluster,
         CreateClusterInput,
+        UpdateClusterInput,
         NodeRecord,
         UpdateNodeLabelsRequest,
         BootstrapTokenMeta,
@@ -115,11 +247,23 @@ use crate::problem::{ApiError, ProblemDetails};
         TopologyResourceKind,
         TopologyResource,
         UpsertResourceInput,
+        RoutesReorderRequest,
         ValidateDraftResult,
-        ImportTomlRequest,
+        ImportTomlInput,
+        ExtractedSecretRef,
+        ImportTomlResult,
+        SimulateClusterInput,
+        SimulateOutputDto,
+        SimulatedPluginStepDto,
+        SimulateShadowWarningDto,
         TopologyRevision,
         PublishRevisionInput,
         RollbackRevisionRequest,
+        DiffChangeKind,
+        ResourceDiffItem,
+        DiffSummary,
+        StructuredDiff,
+        RevisionDiffResult,
         NamespaceStateSummary,
         NamespaceStateResponse,
         UpsertStateItemRequest,
@@ -129,6 +273,76 @@ use crate::problem::{ApiError, ProblemDetails};
         UpsertSecretInput,
         AdminAuditEntry,
         AuditChainVerification,
+        ConvergenceStatus,
+        AiVirtualKey,
+        CreatedVirtualKey,
+        CreateVirtualKeyInput,
+        UpdateVirtualKeyInput,
+        UpdateVirtualKeyResponse,
+        RotateVirtualKeyInput,
+        RotateVirtualKeyResult,
+        RevokeVirtualKeyResult,
+        AiBudgetRecord,
+        UpsertAiBudgetInput,
+        AiBudgetMutationResult,
+        AiPricingOverride,
+        CatalogPricingEntry,
+        PricingCatalogResponse,
+        BulkUpsertPricingInput,
+        BulkUpsertPricingResponse,
+        ImportPricingInput,
+        ImportPricingResult,
+        AiPricingMutationResult,
+        AiProviderDto,
+        AiModelAliasDto,
+        AiModelsListResponse,
+        AiStudioPluginResponse,
+        GuardrailTestRequest,
+        GuardrailTestResponse,
+        PlaygroundTargetInput,
+        PlaygroundRunRequest,
+        PlaygroundExecutionInspector,
+        PlaygroundSingleResult,
+        PlaygroundRunResponse,
+        AiUsageEventRecord,
+        FinopsSummary,
+        FinopsTimeseriesBucket,
+        FinopsBreakdownRow,
+        FinopsExportJson,
+        McpServerDto,
+        McpCatalogEntry,
+        UpdateMcpCatalogRiskInput,
+        McpAgentAcl,
+        UpsertMcpAgentInput,
+        McpAgentMutationResult,
+        McpPolicyTestRequest,
+        McpPolicyFindingDto,
+        McpPolicyTestResponse,
+        McpApprovalRecord,
+        McpApprovalDecisionInput,
+        McpApprovalDecisionResult,
+        McpKillSwitchRecord,
+        CreateMcpKillSwitchInput,
+        McpKillSwitchMutationResult,
+        api_mcp::McpKillSwitchDeleteBody,
+        McpIncidentRecord,
+        RecordMcpIncidentInput,
+        ResolveMcpIncidentInput,
+        TraceHookSpanDto,
+        TraceSpanEventDto,
+        TraceRecordDto,
+        TraceSearchPage,
+        TraceSessionTotalsDto,
+        TraceCorrelationResponse,
+        SecurityAuditEventRecord,
+        SecurityAuditPage,
+        SlowRouteDto,
+        HttpGoldenSignalsDto,
+        AiGoldenSignalsDto,
+        McpGoldenSignalsDto,
+        MetricsSummaryDto,
+        MetricsTimeseriesPointDto,
+        MetricsTimeseriesResponse,
     ))
 )]
 pub struct ConsoleOpenApi;
@@ -141,6 +355,114 @@ pub async fn get_openapi_json() -> Json<utoipa::openapi::OpenApi> {
 // =============================================================================
 // System Status, First-Run Bootstrap & Authentication
 // =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginPackDto {
+    Core,
+    Ai,
+    Mcp,
+}
+
+impl From<PluginPack> for PluginPackDto {
+    fn from(p: PluginPack) -> Self {
+        match p {
+            PluginPack::Core => Self::Core,
+            PluginPack::Ai => Self::Ai,
+            PluginPack::Mcp => Self::Mcp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PluginDescriptorDto {
+    pub name: String,
+    pub pack: PluginPackDto,
+    pub summary: String,
+    pub hook_mask: Vec<String>,
+    pub fast_path_sync: bool,
+    pub config_schema: Value,
+    pub secret_fields: Vec<String>,
+    pub recommended_before: Vec<String>,
+    pub recommended_after: Vec<String>,
+}
+
+impl From<&PluginDescriptor> for PluginDescriptorDto {
+    fn from(d: &PluginDescriptor) -> Self {
+        Self {
+            name: d.name.to_owned(),
+            pack: d.pack.into(),
+            summary: d.summary.to_owned(),
+            hook_mask: d
+                .hook_mask
+                .flag_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            fast_path_sync: d.fast_path_sync,
+            config_schema: d.config_schema.clone(),
+            secret_fields: d.secret_fields.iter().map(|s| (*s).to_owned()).collect(),
+            recommended_before: d
+                .recommended_before
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            recommended_after: d
+                .recommended_after
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PluginSchemasQuery {
+    #[serde(default)]
+    pub pack: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/plugins/schemas",
+    params(("pack" = Option<String>, Query, description = "Optional pack filter: core | ai | mcp")),
+    responses(
+        (status = 200, body = [PluginDescriptorDto]),
+        (status = 400, body = ProblemDetails),
+        (status = 401, body = ProblemDetails)
+    )
+)]
+pub async fn list_plugin_schemas(
+    AuthPrincipal(_p): AuthPrincipal,
+    Query(q): Query<PluginSchemasQuery>,
+) -> Result<Json<Vec<PluginDescriptorDto>>, ApiError> {
+    let reg = PluginSchemaRegistry::builtin();
+    let list: Vec<PluginDescriptorDto> =
+        match q.pack.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => reg.list().iter().map(PluginDescriptorDto::from).collect(),
+            Some("core") => reg
+                .by_pack(PluginPack::Core)
+                .into_iter()
+                .map(PluginDescriptorDto::from)
+                .collect(),
+            Some("ai") => reg
+                .by_pack(PluginPack::Ai)
+                .into_iter()
+                .map(PluginDescriptorDto::from)
+                .collect(),
+            Some("mcp") => reg
+                .by_pack(PluginPack::Mcp)
+                .into_iter()
+                .map(PluginDescriptorDto::from)
+                .collect(),
+            Some(other) => {
+                return Err(ApiError(ConsoleError::BadRequest(format!(
+                    "unknown plugin pack `{other}`; expected `core`, `ai`, or `mcp`"
+                ))));
+            }
+        };
+    Ok(Json(list))
+}
 
 #[utoipa::path(
     get,
@@ -366,9 +688,22 @@ pub async fn list_orgs(
     AuthPrincipal(p): AuthPrincipal,
 ) -> Result<Json<Vec<Organization>>, ApiError> {
     let all = state.store.list_orgs().await?;
+    let all_clusters = state.store.list_clusters(None).await?;
     let visible: Vec<Organization> = all
         .into_iter()
-        .filter(|o| authorize(&p.bindings, Some(&o.id), None, Permission::OrgRead).is_ok())
+        .filter(|o| {
+            authorize(&p.bindings, Some(&o.id), None, Permission::OrgRead).is_ok()
+                || all_clusters.iter().any(|c| {
+                    c.org_id == o.id
+                        && authorize(
+                            &p.bindings,
+                            Some(&o.id),
+                            Some(&c.id),
+                            Permission::ClusterRead,
+                        )
+                        .is_ok()
+                })
+        })
         .collect();
     Ok(Json(visible))
 }
@@ -389,6 +724,12 @@ pub async fn create_org(
     Ok((StatusCode::CREATED, etag_headers(&org.etag), Json(org)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/orgs/{org}/teams",
+    params(("org" = String, Path, description = "Organization slug")),
+    responses((status = 200, body = [Team]))
+)]
 pub async fn list_teams(
     State(state): State<AppState>,
     AuthPrincipal(p): AuthPrincipal,
@@ -399,17 +740,42 @@ pub async fn list_teams(
     Ok(Json(state.store.list_teams(&org.id).await?))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct UpsertTeamRequest {
-    pub name: String,
+#[utoipa::path(
+    get,
+    path = "/api/v1/orgs/{org}/teams/{team}",
+    params(
+        ("org" = String, Path, description = "Organization slug"),
+        ("team" = String, Path, description = "Team slug")
+    ),
+    responses((status = 200, body = Team), (status = 404, body = ProblemDetails))
+)]
+pub async fn get_team(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((org_slug, team_slug)): Path<(String, String)>,
+) -> Result<(HeaderMap, Json<Team>), ApiError> {
+    let org = state.store.get_org_by_slug(&org_slug).await?;
+    authorize(&p.bindings, Some(&org.id), None, Permission::OrgRead)?;
+    let team = state.store.get_team_by_slug(&org.id, &team_slug).await?;
+    Ok((etag_headers(&team.etag), Json(team)))
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/orgs/{org}/teams/{team}",
+    params(
+        ("org" = String, Path, description = "Organization slug"),
+        ("team" = String, Path, description = "Team slug")
+    ),
+    request_body = UpsertTeamInput,
+    responses((status = 200, body = Team), (status = 412, body = ProblemDetails))
+)]
 pub async fn upsert_team(
     State(state): State<AppState>,
     AuthPrincipal(p): AuthPrincipal,
     headers: HeaderMap,
     Path((org_slug, team_slug)): Path<(String, String)>,
-    Json(req): Json<UpsertTeamRequest>,
+    Json(req): Json<UpsertTeamInput>,
 ) -> Result<(HeaderMap, Json<Team>), ApiError> {
     let org = state.store.get_org_by_slug(&org_slug).await?;
     authorize(&p.bindings, Some(&org.id), None, Permission::OrgWrite)?;
@@ -418,12 +784,41 @@ pub async fn upsert_team(
         .upsert_team(
             &org.id,
             &team_slug,
-            &req.name,
+            req,
             extract_if_match(&headers).as_deref(),
             &p.actor,
         )
         .await?;
     Ok((etag_headers(&team.etag), Json(team)))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/orgs/{org}/teams/{team}",
+    params(
+        ("org" = String, Path, description = "Organization slug"),
+        ("team" = String, Path, description = "Team slug")
+    ),
+    responses((status = 204), (status = 404, body = ProblemDetails), (status = 412, body = ProblemDetails))
+)]
+pub async fn delete_team(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((org_slug, team_slug)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let org = state.store.get_org_by_slug(&org_slug).await?;
+    authorize(&p.bindings, Some(&org.id), None, Permission::OrgWrite)?;
+    state
+        .store
+        .delete_team(
+            &org.id,
+            &team_slug,
+            extract_if_match(&headers).as_deref(),
+            &p.actor,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // =============================================================================
@@ -500,6 +895,43 @@ pub async fn get_cluster(
         Permission::ClusterRead,
     )?;
     Ok((etag_headers(&cluster.etag), Json(cluster)))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/clusters/{cluster}",
+    params(("cluster" = String, Path, description = "Cluster slug")),
+    request_body = UpdateClusterInput,
+    responses(
+        (status = 200, body = Cluster),
+        (status = 400, body = ProblemDetails),
+        (status = 412, body = ProblemDetails)
+    )
+)]
+pub async fn update_cluster(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path(cluster_slug): Path<String>,
+    Json(input): Json<UpdateClusterInput>,
+) -> Result<(HeaderMap, Json<Cluster>), ApiError> {
+    let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
+    authorize(
+        &p.bindings,
+        Some(&cluster.org_id),
+        Some(&cluster.id),
+        Permission::ClusterManage,
+    )?;
+    let updated = state
+        .store
+        .update_cluster(
+            &cluster.id,
+            input,
+            extract_if_match(&headers).as_deref(),
+            &p.actor,
+        )
+        .await?;
+    Ok((etag_headers(&updated.etag), Json(updated)))
 }
 
 #[utoipa::path(
@@ -699,6 +1131,24 @@ pub struct AutoPublishQuery {
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/clusters/{cluster}/resources/{kind}/{slug}",
+    responses((status = 200, body = TopologyResource), (status = 404, body = ProblemDetails))
+)]
+pub async fn get_topology_resource(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, kind_str, slug)): Path<(String, String, String)>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    let kind = TopologyResourceKind::parse(&kind_str).ok_or_else(|| {
+        ApiError(ConsoleError::BadRequest(format!(
+            "unknown resource kind `{kind_str}`"
+        )))
+    })?;
+    get_resource_by_kind(state, p, cluster_slug, kind, slug).await
+}
+
+#[utoipa::path(
     put,
     path = "/api/v1/clusters/{cluster}/resources/{kind}/{slug}",
     request_body = UpsertResourceInput,
@@ -715,6 +1165,84 @@ pub async fn upsert_topology_resource(
     Query(q): Query<AutoPublishQuery>,
     Json(input): Json<UpsertResourceInput>,
 ) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    let kind = TopologyResourceKind::parse(&kind_str).ok_or_else(|| {
+        ApiError(ConsoleError::BadRequest(format!(
+            "unknown resource kind `{kind_str}`"
+        )))
+    })?;
+    upsert_resource_by_kind(state, p, headers, cluster_slug, kind, slug, q, input).await
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/clusters/{cluster}/resources/{kind}/{slug}",
+    responses((status = 204), (status = 412, body = ProblemDetails))
+)]
+pub async fn delete_topology_resource(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, kind_str, slug)): Path<(String, String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let kind = TopologyResourceKind::parse(&kind_str).ok_or_else(|| {
+        ApiError(ConsoleError::BadRequest(format!(
+            "unknown resource kind `{kind_str}`"
+        )))
+    })?;
+    delete_resource_by_kind(state, p, headers, cluster_slug, kind, slug).await
+}
+
+async fn list_resources_by_kind(
+    state: AppState,
+    p: shunt_console_core::AuthenticatedPrincipal,
+    cluster_slug: String,
+    kind: TopologyResourceKind,
+) -> Result<Vec<TopologyResource>, ApiError> {
+    let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
+    authorize(
+        &p.bindings,
+        Some(&cluster.org_id),
+        Some(&cluster.id),
+        Permission::TopologyRead,
+    )?;
+    Ok(state
+        .store
+        .list_topology_resources(&cluster.id, Some(kind))
+        .await?)
+}
+
+async fn get_resource_by_kind(
+    state: AppState,
+    p: shunt_console_core::AuthenticatedPrincipal,
+    cluster_slug: String,
+    kind: TopologyResourceKind,
+    slug: String,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
+    authorize(
+        &p.bindings,
+        Some(&cluster.org_id),
+        Some(&cluster.id),
+        Permission::TopologyRead,
+    )?;
+    let res = state
+        .store
+        .get_topology_resource(&cluster.id, kind, &slug)
+        .await?;
+    Ok((etag_headers(&res.etag), Json(res)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_resource_by_kind(
+    state: AppState,
+    p: shunt_console_core::AuthenticatedPrincipal,
+    headers: HeaderMap,
+    cluster_slug: String,
+    kind: TopologyResourceKind,
+    slug: String,
+    q: AutoPublishQuery,
+    input: UpsertResourceInput,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
     let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
     authorize(
         &p.bindings,
@@ -722,11 +1250,6 @@ pub async fn upsert_topology_resource(
         Some(&cluster.id),
         Permission::TopologyWrite,
     )?;
-    let kind = TopologyResourceKind::parse(&kind_str).ok_or_else(|| {
-        ApiError(ConsoleError::BadRequest(format!(
-            "unknown resource kind `{kind_str}`"
-        )))
-    })?;
     let res = state
         .store
         .upsert_topology_resource(
@@ -751,7 +1274,7 @@ pub async fn upsert_topology_resource(
                 &cluster.id,
                 PublishRevisionInput {
                     ring_selector: "*".to_owned(),
-                    notes: format!("Auto-published after updating {kind_str}/{slug}"),
+                    notes: format!("Auto-published after updating {}/{slug}", kind.as_str()),
                     strict: false,
                 },
                 &p.actor,
@@ -761,16 +1284,13 @@ pub async fn upsert_topology_resource(
     Ok((etag_headers(&res.etag), Json(res)))
 }
 
-#[utoipa::path(
-    delete,
-    path = "/api/v1/clusters/{cluster}/resources/{kind}/{slug}",
-    responses((status = 204), (status = 412, body = ProblemDetails))
-)]
-pub async fn delete_topology_resource(
-    State(state): State<AppState>,
-    AuthPrincipal(p): AuthPrincipal,
+async fn delete_resource_by_kind(
+    state: AppState,
+    p: shunt_console_core::AuthenticatedPrincipal,
     headers: HeaderMap,
-    Path((cluster_slug, kind_str, slug)): Path<(String, String, String)>,
+    cluster_slug: String,
+    kind: TopologyResourceKind,
+    slug: String,
 ) -> Result<StatusCode, ApiError> {
     let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
     authorize(
@@ -779,11 +1299,6 @@ pub async fn delete_topology_resource(
         Some(&cluster.id),
         Permission::TopologyWrite,
     )?;
-    let kind = TopologyResourceKind::parse(&kind_str).ok_or_else(|| {
-        ApiError(ConsoleError::BadRequest(format!(
-            "unknown resource kind `{kind_str}`"
-        )))
-    })?;
     state
         .store
         .delete_topology_resource(
@@ -795,6 +1310,363 @@ pub async fn delete_topology_resource(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/listeners", responses((status = 200, body = [TopologyResource])))]
+pub async fn list_listeners(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path(cluster_slug): Path<String>,
+) -> Result<Json<Vec<TopologyResource>>, ApiError> {
+    Ok(Json(
+        list_resources_by_kind(state, p, cluster_slug, TopologyResourceKind::Server).await?,
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/listeners/{slug}", responses((status = 200, body = TopologyResource), (status = 404, body = ProblemDetails)))]
+pub async fn get_listener(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    get_resource_by_kind(state, p, cluster_slug, TopologyResourceKind::Server, slug).await
+}
+
+#[utoipa::path(put, path = "/api/v1/clusters/{cluster}/listeners/{slug}", request_body = UpsertResourceInput, responses((status = 200, body = TopologyResource), (status = 412, body = ProblemDetails)))]
+pub async fn upsert_listener(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+    Query(q): Query<AutoPublishQuery>,
+    Json(input): Json<UpsertResourceInput>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    upsert_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::Server,
+        slug,
+        q,
+        input,
+    )
+    .await
+}
+
+#[utoipa::path(delete, path = "/api/v1/clusters/{cluster}/listeners/{slug}", responses((status = 204), (status = 412, body = ProblemDetails)))]
+pub async fn delete_listener(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    delete_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::Server,
+        slug,
+    )
+    .await
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/upstreams", responses((status = 200, body = [TopologyResource])))]
+pub async fn list_upstreams(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path(cluster_slug): Path<String>,
+) -> Result<Json<Vec<TopologyResource>>, ApiError> {
+    Ok(Json(
+        list_resources_by_kind(state, p, cluster_slug, TopologyResourceKind::Upstream).await?,
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/upstreams/{slug}", responses((status = 200, body = TopologyResource), (status = 404, body = ProblemDetails)))]
+pub async fn get_upstream(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    get_resource_by_kind(state, p, cluster_slug, TopologyResourceKind::Upstream, slug).await
+}
+
+#[utoipa::path(put, path = "/api/v1/clusters/{cluster}/upstreams/{slug}", request_body = UpsertResourceInput, responses((status = 200, body = TopologyResource), (status = 412, body = ProblemDetails)))]
+pub async fn upsert_upstream(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+    Query(q): Query<AutoPublishQuery>,
+    Json(input): Json<UpsertResourceInput>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    upsert_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::Upstream,
+        slug,
+        q,
+        input,
+    )
+    .await
+}
+
+#[utoipa::path(delete, path = "/api/v1/clusters/{cluster}/upstreams/{slug}", responses((status = 204), (status = 412, body = ProblemDetails)))]
+pub async fn delete_upstream(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    delete_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::Upstream,
+        slug,
+    )
+    .await
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/route-groups", responses((status = 200, body = [TopologyResource])))]
+pub async fn list_route_groups(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path(cluster_slug): Path<String>,
+) -> Result<Json<Vec<TopologyResource>>, ApiError> {
+    Ok(Json(
+        list_resources_by_kind(state, p, cluster_slug, TopologyResourceKind::RouteGroup).await?,
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/route-groups/{slug}", responses((status = 200, body = TopologyResource), (status = 404, body = ProblemDetails)))]
+pub async fn get_route_group(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    get_resource_by_kind(
+        state,
+        p,
+        cluster_slug,
+        TopologyResourceKind::RouteGroup,
+        slug,
+    )
+    .await
+}
+
+#[utoipa::path(put, path = "/api/v1/clusters/{cluster}/route-groups/{slug}", request_body = UpsertResourceInput, responses((status = 200, body = TopologyResource), (status = 412, body = ProblemDetails)))]
+pub async fn upsert_route_group(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+    Query(q): Query<AutoPublishQuery>,
+    Json(input): Json<UpsertResourceInput>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    upsert_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::RouteGroup,
+        slug,
+        q,
+        input,
+    )
+    .await
+}
+
+#[utoipa::path(delete, path = "/api/v1/clusters/{cluster}/route-groups/{slug}", responses((status = 204), (status = 412, body = ProblemDetails)))]
+pub async fn delete_route_group(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    delete_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::RouteGroup,
+        slug,
+    )
+    .await
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/routes", responses((status = 200, body = [TopologyResource])))]
+pub async fn list_routes(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path(cluster_slug): Path<String>,
+) -> Result<(HeaderMap, Json<Vec<TopologyResource>>), ApiError> {
+    let routes =
+        list_resources_by_kind(state, p, cluster_slug, TopologyResourceKind::Route).await?;
+    let etag = compute_routes_collection_etag(&routes);
+    Ok((etag_headers(&etag), Json(routes)))
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/routes/{slug}", responses((status = 200, body = TopologyResource), (status = 404, body = ProblemDetails)))]
+pub async fn get_route(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    get_resource_by_kind(state, p, cluster_slug, TopologyResourceKind::Route, slug).await
+}
+
+#[utoipa::path(put, path = "/api/v1/clusters/{cluster}/routes/{slug}", request_body = UpsertResourceInput, responses((status = 200, body = TopologyResource), (status = 412, body = ProblemDetails)))]
+pub async fn upsert_route(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+    Query(q): Query<AutoPublishQuery>,
+    Json(input): Json<UpsertResourceInput>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    upsert_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::Route,
+        slug,
+        q,
+        input,
+    )
+    .await
+}
+
+#[utoipa::path(delete, path = "/api/v1/clusters/{cluster}/routes/{slug}", responses((status = 204), (status = 412, body = ProblemDetails)))]
+pub async fn delete_route(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    delete_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::Route,
+        slug,
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RoutesReorderRequest {
+    pub order: Vec<String>,
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/clusters/{cluster}/routes:reorder",
+    request_body = RoutesReorderRequest,
+    responses(
+        (status = 200, body = [TopologyResource]),
+        (status = 400, body = ProblemDetails),
+        (status = 412, body = ProblemDetails)
+    )
+)]
+pub async fn reorder_routes(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path(cluster_slug): Path<String>,
+    Json(req): Json<RoutesReorderRequest>,
+) -> Result<(HeaderMap, Json<Vec<TopologyResource>>), ApiError> {
+    let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
+    authorize(
+        &p.bindings,
+        Some(&cluster.org_id),
+        Some(&cluster.id),
+        Permission::TopologyWrite,
+    )?;
+    let updated = state
+        .store
+        .reorder_routes(
+            &cluster.id,
+            &req.order,
+            extract_if_match(&headers).as_deref(),
+            &p.actor,
+        )
+        .await?;
+    let etag = compute_routes_collection_etag(&updated);
+    Ok((etag_headers(&etag), Json(updated)))
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/global-plugins", responses((status = 200, body = [TopologyResource])))]
+pub async fn list_global_plugins(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path(cluster_slug): Path<String>,
+) -> Result<Json<Vec<TopologyResource>>, ApiError> {
+    Ok(Json(
+        list_resources_by_kind(state, p, cluster_slug, TopologyResourceKind::GlobalPlugin).await?,
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/global-plugins/{slug}", responses((status = 200, body = TopologyResource), (status = 404, body = ProblemDetails)))]
+pub async fn get_global_plugin(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    get_resource_by_kind(
+        state,
+        p,
+        cluster_slug,
+        TopologyResourceKind::GlobalPlugin,
+        slug,
+    )
+    .await
+}
+
+#[utoipa::path(put, path = "/api/v1/clusters/{cluster}/global-plugins/{slug}", request_body = UpsertResourceInput, responses((status = 200, body = TopologyResource), (status = 412, body = ProblemDetails)))]
+pub async fn upsert_global_plugin(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+    Query(q): Query<AutoPublishQuery>,
+    Json(input): Json<UpsertResourceInput>,
+) -> Result<(HeaderMap, Json<TopologyResource>), ApiError> {
+    upsert_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::GlobalPlugin,
+        slug,
+        q,
+        input,
+    )
+    .await
+}
+
+#[utoipa::path(delete, path = "/api/v1/clusters/{cluster}/global-plugins/{slug}", responses((status = 204), (status = 412, body = ProblemDetails)))]
+pub async fn delete_global_plugin(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    headers: HeaderMap,
+    Path((cluster_slug, slug)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    delete_resource_by_kind(
+        state,
+        p,
+        headers,
+        cluster_slug,
+        TopologyResourceKind::GlobalPlugin,
+        slug,
+    )
+    .await
 }
 
 #[utoipa::path(
@@ -817,23 +1689,18 @@ pub async fn validate_cluster_draft(
     Ok(Json(state.store.validate_cluster_draft(&cluster.id).await?))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct ImportTomlRequest {
-    pub toml: String,
-}
-
 #[utoipa::path(
     post,
     path = "/api/v1/clusters/{cluster}/import-toml",
-    request_body = ImportTomlRequest,
-    responses((status = 200, body = ValidateDraftResult))
+    request_body = ImportTomlInput,
+    responses((status = 200, body = ImportTomlResult), (status = 400, body = ProblemDetails))
 )]
 pub async fn import_cluster_toml(
     State(state): State<AppState>,
     AuthPrincipal(p): AuthPrincipal,
     Path(cluster_slug): Path<String>,
-    Json(req): Json<ImportTomlRequest>,
-) -> Result<Json<ValidateDraftResult>, ApiError> {
+    Json(req): Json<ImportTomlInput>,
+) -> Result<Json<ImportTomlResult>, ApiError> {
     let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
     authorize(
         &p.bindings,
@@ -844,8 +1711,82 @@ pub async fn import_cluster_toml(
     Ok(Json(
         state
             .store
-            .import_toml_into_cluster(&cluster.id, &req.toml, &p.actor)
+            .import_toml_with_options(&cluster.id, req, &p.actor)
             .await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/clusters/{cluster}/simulate",
+    request_body = SimulateClusterInput,
+    responses(
+        (status = 200, body = SimulateOutputDto),
+        (status = 400, body = ProblemDetails),
+        (status = 404, body = ProblemDetails),
+        (status = 422, body = ProblemDetails)
+    )
+)]
+pub async fn simulate_cluster(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path(cluster_slug): Path<String>,
+    Json(input): Json<SimulateClusterInput>,
+) -> Result<Json<SimulateOutputDto>, ApiError> {
+    let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
+    authorize(
+        &p.bindings,
+        Some(&cluster.org_id),
+        Some(&cluster.id),
+        Permission::TopologyRead,
+    )?;
+
+    // Validate HTTP request fields eagerly with `http` crate so malformed inputs map cleanly to 400.
+    let method_trimmed = input.method.trim();
+    if method_trimmed.is_empty()
+        || http::Method::from_bytes(method_trimmed.to_ascii_uppercase().as_bytes()).is_err()
+    {
+        return Err(ApiError(ConsoleError::BadRequest(format!(
+            "invalid HTTP method `{}`",
+            input.method
+        ))));
+    }
+    let path_trimmed = input.path.trim();
+    if path_trimmed.is_empty()
+        || !path_trimmed.starts_with('/')
+        || path_trimmed.parse::<Uri>().is_err()
+    {
+        return Err(ApiError(ConsoleError::BadRequest(format!(
+            "invalid request path `{}` (must start with `/`)",
+            input.path
+        ))));
+    }
+    if let Some(host) = input
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && HeaderValue::from_str(host).is_err()
+    {
+        return Err(ApiError(ConsoleError::BadRequest(format!(
+            "invalid host `{host}`"
+        ))));
+    }
+    for (k, v) in &input.headers {
+        if axum::http::HeaderName::from_bytes(k.trim().as_bytes()).is_err() {
+            return Err(ApiError(ConsoleError::BadRequest(format!(
+                "invalid header name `{k}`"
+            ))));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            return Err(ApiError(ConsoleError::BadRequest(format!(
+                "invalid header value for `{k}`"
+            ))));
+        }
+    }
+
+    Ok(Json(
+        state.store.simulate_cluster(&cluster.id, input).await?,
     ))
 }
 
@@ -872,13 +1813,25 @@ pub async fn list_revisions(
 #[utoipa::path(
     get,
     path = "/api/v1/clusters/{cluster}/revisions/{rev}",
+    params(
+        ("cluster" = String, Path, description = "Cluster slug"),
+        ("rev" = u64, Path, description = "Revision number")
+    ),
     responses((status = 200, body = TopologyRevision))
 )]
 pub async fn get_revision(
     State(state): State<AppState>,
     AuthPrincipal(p): AuthPrincipal,
-    Path((cluster_slug, rev)): Path<(String, u64)>,
-) -> Result<Json<TopologyRevision>, ApiError> {
+    Path((cluster_slug, rev_str)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    if rev_str.contains(':') {
+        return Ok((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response());
+    }
+    let rev: u64 = rev_str.parse().map_err(|_| {
+        ApiError(ConsoleError::BadRequest(format!(
+            "invalid revision number `{rev_str}`"
+        )))
+    })?;
     let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
     authorize(
         &p.bindings,
@@ -886,7 +1839,45 @@ pub async fn get_revision(
         Some(&cluster.id),
         Permission::TopologyRead,
     )?;
-    Ok(Json(state.store.get_revision(&cluster.id, rev).await?))
+    Ok(Json(state.store.get_revision(&cluster.id, rev).await?).into_response())
+}
+
+/// Dispatches `POST /api/v1/clusters/{cluster}/revisions/{rev}:promote` and `:rollback`.
+/// (`axum` / `matchit 0.8.4` rejects `{rev}:promote` as a separate route pattern.)
+pub async fn dispatch_revision_action(
+    state: State<AppState>,
+    auth: AuthPrincipal,
+    Path((cluster_slug, rev_action)): Path<(String, String)>,
+    body: Option<Json<RollbackRevisionRequest>>,
+) -> Result<Response, ApiError> {
+    let Some((rev_str, action)) = rev_action.split_once(':') else {
+        if rev_action.parse::<u64>().is_ok() {
+            return Ok((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response());
+        }
+        return Err(ApiError(ConsoleError::NotFound(format!(
+            "unknown revision endpoint `{rev_action}`"
+        ))));
+    };
+    let rev: u64 = rev_str.parse().map_err(|_| {
+        ApiError(ConsoleError::BadRequest(format!(
+            "invalid revision number `{rev_str}`"
+        )))
+    })?;
+    match action {
+        "promote" => Ok(
+            promote_revision(state, auth, Path((cluster_slug, rev)), body)
+                .await?
+                .into_response(),
+        ),
+        "rollback" => Ok(
+            rollback_revision(state, auth, Path((cluster_slug, rev)), body)
+                .await?
+                .into_response(),
+        ),
+        _ => Err(ApiError(ConsoleError::NotFound(format!(
+            "unknown revision action `:{action}`"
+        )))),
+    }
 }
 
 #[utoipa::path(
@@ -923,9 +1914,13 @@ pub struct RollbackRevisionRequest {
 
 #[utoipa::path(
     post,
-    path = "/api/v1/clusters/{cluster}/revisions/{rev}/rollback",
+    path = "/api/v1/clusters/{cluster}/revisions/{rev}:rollback",
+    params(
+        ("cluster" = String, Path, description = "Cluster slug"),
+        ("rev" = u64, Path, description = "Target revision number")
+    ),
     request_body = RollbackRevisionRequest,
-    responses((status = 200, body = Cluster))
+    responses((status = 200, body = Cluster), (status = 404, body = ProblemDetails))
 )]
 pub async fn rollback_revision(
     State(state): State<AppState>,
@@ -950,6 +1945,16 @@ pub async fn rollback_revision(
     Ok(Json(updated))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/clusters/{cluster}/revisions/{rev}:promote",
+    params(
+        ("cluster" = String, Path, description = "Cluster slug"),
+        ("rev" = u64, Path, description = "Target revision number")
+    ),
+    request_body = RollbackRevisionRequest,
+    responses((status = 200, body = Cluster), (status = 404, body = ProblemDetails))
+)]
 pub async fn promote_revision(
     State(state): State<AppState>,
     AuthPrincipal(p): AuthPrincipal,
@@ -971,6 +1976,47 @@ pub async fn promote_revision(
         .rollback_or_promote_revision(&cluster.id, rev, &selector, "revision.promote", &p.actor)
         .await?;
     Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevisionDiffQuery {
+    #[serde(default)]
+    pub against: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/clusters/{cluster}/revisions/{rev}/diff",
+    params(
+        ("cluster" = String, Path, description = "Cluster slug"),
+        ("rev" = String, Path, description = "Target revision number or `draft`"),
+        ("against" = Option<String>, Query, description = "Baseline revision (`0`, `draft`, or revision number)")
+    ),
+    responses(
+        (status = 200, body = RevisionDiffResult),
+        (status = 400, body = ProblemDetails),
+        (status = 404, body = ProblemDetails)
+    )
+)]
+pub async fn diff_revisions(
+    State(state): State<AppState>,
+    AuthPrincipal(p): AuthPrincipal,
+    Path((cluster_slug, rev)): Path<(String, String)>,
+    Query(q): Query<RevisionDiffQuery>,
+) -> Result<Json<RevisionDiffResult>, ApiError> {
+    let cluster = state.store.get_cluster_by_slug(&cluster_slug).await?;
+    authorize(
+        &p.bindings,
+        Some(&cluster.org_id),
+        Some(&cluster.id),
+        Permission::TopologyRead,
+    )?;
+    Ok(Json(
+        state
+            .store
+            .diff_topology(&cluster.id, &rev, q.against.as_deref())
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -1250,6 +2296,8 @@ pub struct CreateRoleBindingRequest {
     pub role: Role,
     #[serde(default)]
     pub cluster_id: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 #[utoipa::path(
@@ -1268,7 +2316,14 @@ pub async fn create_role_binding(
     authorize(&p.bindings, Some(&org.id), None, Permission::RbacManage)?;
     let rb = state
         .store
-        .create_role_binding(&org.id, &req.user_id, req.role, req.cluster_id, &p.actor)
+        .create_role_binding(
+            &org.id,
+            &req.user_id,
+            req.role,
+            req.cluster_id,
+            req.team_id,
+            &p.actor,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(rb)))
 }
@@ -1410,10 +2465,14 @@ pub async fn delete_oidc_provider(
 // Tamper-Evident Admin Audit Log
 // =============================================================================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct AuditListQuery {
     #[serde(default = "default_audit_limit")]
     pub limit: i64,
+    #[serde(default)]
+    pub org: Option<String>,
+    #[serde(default)]
+    pub cluster: Option<String>,
 }
 
 fn default_audit_limit() -> i64 {
@@ -1423,24 +2482,94 @@ fn default_audit_limit() -> i64 {
 #[utoipa::path(
     get,
     path = "/api/v1/audit/admin",
-    responses((status = 200, body = [AdminAuditEntry]))
+    params(AuditListQuery),
+    responses(
+        (status = 200, body = [AdminAuditEntry]),
+        (status = 403, body = ProblemDetails)
+    )
 )]
 pub async fn list_admin_audit(
     State(state): State<AppState>,
     AuthPrincipal(p): AuthPrincipal,
     Query(q): Query<AuditListQuery>,
 ) -> Result<Json<Vec<AdminAuditEntry>>, ApiError> {
-    // Allow any principal with AuditRead on at least one scope.
-    let can_read = p
+    let audit_bindings: Vec<_> = p
         .bindings
         .iter()
-        .any(|b| shunt_console_core::role_allows(b.role, Permission::AuditRead));
-    if !can_read {
+        .filter(|b| shunt_console_core::role_allows(b.role, Permission::AuditRead))
+        .collect();
+    if audit_bindings.is_empty() {
         return Err(ApiError(ConsoleError::Forbidden(
             "AuditRead permission required".to_owned(),
         )));
     }
-    Ok(Json(state.store.list_admin_audit(q.limit).await?))
+
+    let org_filter = match q.org.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(org_ref) => {
+            let org = match state.store.get_org_by_id(org_ref).await {
+                Ok(o) => o,
+                Err(_) => state.store.get_org_by_slug(org_ref).await?,
+            };
+            authorize(&p.bindings, Some(&org.id), None, Permission::AuditRead)?;
+            Some(org.id)
+        }
+        None => None,
+    };
+
+    let cluster_filter = match q
+        .cluster
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cls_ref) => {
+            let cls = match state.store.get_cluster_by_id(cls_ref).await {
+                Ok(c) => c,
+                Err(_) => state.store.get_cluster_by_slug(cls_ref).await?,
+            };
+            if let Some(ref oid) = org_filter
+                && &cls.org_id != oid
+            {
+                return Err(ApiError(ConsoleError::Forbidden(
+                    "cluster does not belong to specified organization".to_owned(),
+                )));
+            }
+            authorize(
+                &p.bindings,
+                Some(&cls.org_id),
+                Some(&cls.id),
+                Permission::AuditRead,
+            )?;
+            Some(cls.id)
+        }
+        None => None,
+    };
+
+    let has_global_audit = audit_bindings
+        .iter()
+        .any(|b| b.role == Role::SuperAdmin || (b.org_id.is_none() && b.cluster_id.is_none()));
+    let allowed_scopes = if has_global_audit || org_filter.is_some() || cluster_filter.is_some() {
+        None
+    } else {
+        Some(
+            audit_bindings
+                .iter()
+                .map(|b| (b.org_id.clone(), b.cluster_id.clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    Ok(Json(
+        state
+            .store
+            .list_admin_audit_scoped(
+                allowed_scopes.as_deref(),
+                org_filter.as_deref(),
+                cluster_filter.as_deref(),
+                q.limit,
+            )
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -1468,7 +2597,7 @@ pub async fn verify_admin_audit(
 // Helpers
 // =============================================================================
 
-fn etag_headers(etag: &str) -> HeaderMap {
+pub(crate) fn etag_headers(etag: &str) -> HeaderMap {
     let mut map = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(etag) {
         map.insert(header::ETAG, val);

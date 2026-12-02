@@ -3,8 +3,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use shunt_console_api::ingest::spawn_ingest_worker_pool;
 use shunt_console_api::{AppState, build_router};
-use shunt_console_core::{ConsoleStore, ConsoleStoreConfig, InitialBootstrapInput};
+use shunt_console_core::{
+    ConsoleStore, ConsoleStoreConfig, InitialBootstrapInput, TelemetryRetentionConfig,
+    TelemetryStore,
+};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -51,6 +55,62 @@ enum Commands {
         /// Mark session cookies with the `Secure` attribute (recommended behind HTTPS).
         #[arg(long = "secure-cookies")]
         secure_cookies: bool,
+        /// Bounded in-memory queue capacity for `/ingest/v1/{traces,audit}` jobs.
+        #[arg(
+            long = "ingest-queue-capacity",
+            env = "SHUNT_CONSOLE_INGEST_QUEUE_CAPACITY",
+            default_value_t = 4096
+        )]
+        ingest_queue_capacity: usize,
+        /// Bounded broadcast channel capacity for live SSE trace tailing (`/traces/stream`).
+        #[arg(
+            long = "trace-bus-capacity",
+            env = "SHUNT_CONSOLE_TRACE_BUS_CAPACITY",
+            default_value_t = 2048
+        )]
+        trace_bus_capacity: usize,
+        /// Number of isolated background worker tasks draining telemetry/audit ingest jobs.
+        #[arg(
+            long = "ingest-workers",
+            env = "SHUNT_CONSOLE_INGEST_WORKERS",
+            default_value_t = 2
+        )]
+        ingest_workers: usize,
+        /// Raw `trace_records` retention TTL in days (`0` disables TTL pruning).
+        #[arg(
+            long = "trace-retention-days",
+            env = "SHUNT_CONSOLE_TRACE_RETENTION_DAYS",
+            default_value_t = 7
+        )]
+        trace_retention_days: u64,
+        /// Maximum retained rows in `trace_records` (`0` disables row cap pruning).
+        #[arg(
+            long = "trace-max-rows",
+            env = "SHUNT_CONSOLE_TRACE_MAX_ROWS",
+            default_value_t = 500_000
+        )]
+        trace_max_rows: u64,
+        /// Raw `security_audit_events` retention TTL in days (`0` disables TTL pruning).
+        #[arg(
+            long = "audit-retention-days",
+            env = "SHUNT_CONSOLE_AUDIT_RETENTION_DAYS",
+            default_value_t = 90
+        )]
+        audit_retention_days: u64,
+        /// `metrics_rollups_1m` retention TTL in days (`1h` and `1d` rollups are preserved).
+        #[arg(
+            long = "rollup-1m-retention-days",
+            env = "SHUNT_CONSOLE_ROLLUP_1M_RETENTION_DAYS",
+            default_value_t = 7
+        )]
+        rollup_1m_retention_days: u64,
+        /// Interval in seconds between incremental bounded telemetry compaction ticks.
+        #[arg(
+            long = "compactor-interval-secs",
+            env = "SHUNT_CONSOLE_COMPACTOR_INTERVAL_SECS",
+            default_value_t = 60
+        )]
+        compactor_interval_secs: u64,
     },
     /// Run database migrations and exit.
     Migrate {
@@ -156,6 +216,7 @@ async fn main() -> ExitCode {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .try_init();
 
     let cli = Cli::parse();
@@ -167,10 +228,25 @@ async fn main() -> ExitCode {
             public_url,
             dev_cors,
             secure_cookies,
+            ingest_queue_capacity,
+            trace_bus_capacity,
+            ingest_workers,
+            trace_retention_days,
+            trace_max_rows,
+            audit_retention_days,
+            rollup_1m_retention_days,
+            compactor_interval_secs,
         } => {
             let store = match connect_store(&database_url, &master_key_env).await {
                 Ok(s) => s,
                 Err(code) => return code,
+            };
+            let telemetry = match TelemetryStore::connect(&database_url, Arc::clone(&store)).await {
+                Ok(t) => Arc::new(t),
+                Err(err) => {
+                    eprintln!("error: failed to connect telemetry store `{database_url}`: {err}");
+                    return ExitCode::FAILURE;
+                }
             };
             let addr: SocketAddr = match listen.parse() {
                 Ok(a) => a,
@@ -188,8 +264,20 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let state = AppState::new(
+            let (ingest_tx, ingest_rx) = tokio::sync::mpsc::channel(ingest_queue_capacity.max(1));
+            let (trace_bus, _) = tokio::sync::broadcast::channel(trace_bus_capacity.max(1));
+            let ingest_handles = spawn_ingest_worker_pool(
+                ingest_workers.max(1),
+                ingest_rx,
+                Arc::clone(&telemetry),
+                trace_bus.clone(),
+            );
+
+            let state = AppState::with_telemetry(
                 Arc::clone(&store),
+                Arc::clone(&telemetry),
+                ingest_tx,
+                trace_bus,
                 resolved_public_url.clone(),
                 secure_cookies,
             );
@@ -222,11 +310,95 @@ async fn main() -> ExitCode {
             }
             println!();
 
+            let (reaper_shutdown_tx, mut reaper_shutdown_rx) = tokio::sync::watch::channel(false);
+            let reaper_store = Arc::clone(&store);
+            let reaper_handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = reaper_shutdown_rx.changed() => {
+                            if *reaper_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            match reaper_store.reap_expired_virtual_key_rotations().await {
+                                Ok(count) if count > 0 => {
+                                    info!(reaped = count, "expired virtual key grace rotations reaped");
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "virtual key grace rotation reaper failed");
+                                }
+                            }
+                            match reaper_store.reap_expired_mcp_state().await {
+                                Ok(count) if count > 0 => {
+                                    info!(reaped = count, "expired MCP approvals/kill-switches reaped");
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "MCP expiry reaper failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut compactor_shutdown_rx = reaper_shutdown_tx.subscribe();
+            let compactor_telemetry = Arc::clone(&telemetry);
+            let retention_cfg = TelemetryRetentionConfig {
+                trace_retention_days,
+                trace_max_rows,
+                audit_retention_days,
+                rollup_1m_retention_days,
+                ..TelemetryRetentionConfig::default()
+            };
+            let compactor_interval = compactor_interval_secs.max(1);
+            let compactor_handle = tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(std::time::Duration::from_secs(compactor_interval));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = compactor_shutdown_rx.changed() => {
+                            if *compactor_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            match compactor_telemetry.compact_telemetry_once(&retention_cfg).await {
+                                Ok(rep) if rep.deleted_traces_ttl > 0 || rep.deleted_traces_cap > 0 || rep.deleted_security_audit > 0 || rep.deleted_rollups_1m > 0 => {
+                                    info!(
+                                        deleted_traces_ttl = rep.deleted_traces_ttl,
+                                        deleted_traces_cap = rep.deleted_traces_cap,
+                                        deleted_security_audit = rep.deleted_security_audit,
+                                        deleted_rollups_1m = rep.deleted_rollups_1m,
+                                        "telemetry compaction pass completed"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "telemetry compactor failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
             info!(listen = %bound, "shunt-console control plane listening");
-            if let Err(err) = axum::serve(listener, app)
+            let serve_res = axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal())
-                .await
-            {
+                .await;
+            let _ = reaper_shutdown_tx.send(true);
+            let _ = reaper_handle.await;
+            let _ = compactor_handle.await;
+            for h in ingest_handles {
+                let _ = h.await;
+            }
+            if let Err(err) = serve_res {
                 error!(error = %err, "server exited with error");
                 return ExitCode::FAILURE;
             }

@@ -24,11 +24,12 @@
   /* Neutral ink typography */
   --ink: #111113;
   --ink-secondary: #4e4e56;
-  --ink-muted: #8a8a93;
+  --ink-muted: #666670;
 
   /* Warm Shunt terracotta/copper brand accent (restrained & intentional) */
-  --brand: #d95b26;
-  --brand-hover: #c04a1a;
+  --brand: #c24916;
+  --brand-hover: #a63d11;
+  --brand-ink: #ffffff;
   --brand-soft: #fff4ee;
   --brand-border: #f5d2c0;
 
@@ -38,18 +39,20 @@
   --ok-soft: #f0fdf4;
   --ok-border: #bbf7d0;
 
-  --warn: #b45309;
+  --warn: #9a4405;
   --warn-dot: #f59e0b;
   --warn-soft: #fffbeb;
   --warn-border: #fde68a;
 
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-dot: #ef4444;
   --danger-soft: #fef2f2;
   --danger-border: #fecaca;
 
   --info: #4f46e5;
   --info-dot: #6366f1;
+  --info-soft: #eef2ff;
+  --info-border: #c7d2fe;
 }
 
 :root[data-theme='dark'] {
@@ -66,10 +69,11 @@
 
   --ink: #f5f5f7;
   --ink-secondary: #b4b4be;
-  --ink-muted: #767681;
+  --ink-muted: #92929e;
 
   --brand: #f27844;
   --brand-hover: #fa8d5e;
+  --brand-ink: #111113;
   --brand-soft: rgba(242, 120, 68, 0.14);
   --brand-border: rgba(242, 120, 68, 0.32);
 
@@ -90,6 +94,8 @@
 
   --info: #818cf8;
   --info-dot: #818cf8;
+  --info-soft: rgba(129, 140, 248, 0.14);
+  --info-border: rgba(129, 140, 248, 0.30);
 }
 
 @layer base {
@@ -163,11 +169,17 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px 16px;
     min-height: 54px;
-    padding: 11px 24px;
+    padding: 11px 16px;
     border-bottom: 1px solid var(--border-row);
     transition: background 100ms ease;
+  }
+
+  @media (min-width: 640px) {
+    .row-item {
+      padding: 11px 24px;
+    }
   }
 
   .row-item:last-child {
@@ -187,6 +199,8 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    max-width: 100%;
+    overflow: hidden;
     padding: 2px 8px;
     border-radius: 6px;
     font-size: 12px;
@@ -210,6 +224,13 @@
     padding: 3px;
     border-radius: 9px;
     background: var(--surface-subtle);
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .segmented::-webkit-scrollbar {
+    display: none;
   }
 
   .segmented-btn {
@@ -313,7 +334,7 @@
 
   .btn-brand {
     background: var(--brand);
-    color: #ffffff;
+    color: var(--brand-ink);
     border-color: var(--brand);
   }
 
@@ -404,5 +425,35 @@
 
   .toggle-switch[data-checked='true'] .toggle-knob {
     transform: translateX(16px);
+  }
+
+  /* Visual Config Studio: diagnostic squiggles & unified diff lines */
+  .diagnostic-squiggle-warn {
+    text-decoration-line: underline;
+    text-decoration-style: wavy;
+    text-decoration-color: var(--warn);
+    text-underline-offset: 4px;
+  }
+
+  .diagnostic-squiggle-error {
+    text-decoration-line: underline;
+    text-decoration-style: wavy;
+    text-decoration-color: var(--danger);
+    text-underline-offset: 4px;
+  }
+
+  .diff-line-add {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
+  .diff-line-del {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .diff-line-hunk {
+    background: var(--brand-soft);
+    color: var(--brand);
   }
 }

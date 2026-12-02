@@ -109,7 +109,15 @@ impl RuntimeRegistry {
             .expect("RuntimeRegistry otlp_exporters lock poisoned");
         guard
             .entry(config.clone())
-            .or_insert_with(|| Arc::new(OtlpHttpExporter::new(config.clone())))
+            .or_insert_with(|| {
+                let exporter =
+                    if config.insecure_skip_verify && config.endpoint.starts_with("https://") {
+                        OtlpHttpExporter::new(config.clone())
+                    } else {
+                        OtlpHttpExporter::new(config.clone()).with_http_client(self.http_client())
+                    };
+                Arc::new(exporter)
+            })
             .clone()
     }
 

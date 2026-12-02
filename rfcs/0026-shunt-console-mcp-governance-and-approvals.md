@@ -1,6 +1,6 @@
 # RFC 0026: `shunt-console` — MCP Governance, Tool ACLs & Human-in-the-Loop Approvals
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Crates / Directories:** `shunt-mcp`, `shunt-plugin-sdk`, `console/crates/shunt-console-core`, `console/crates/shunt-console-api`, `console/web`
 - **Depends On:** [RFC 0023](./0023-shunt-console-architecture-and-control-plane.md), [RFC 0019](./0019-mcp-and-agentic-gateway.md)
 
@@ -16,7 +16,7 @@ This RFC specifies **Pillar D (MCP & Agentic Governance)** of `shunt-console`. B
 
 Autonomous coding, DevOps, and enterprise agents calling MCP tools (`github__merge_pr`, `postgres__execute_sql`, `aws__delete_stack`, `slack__post_message`) represent a far higher-impact security boundary than read-only LLM text generation. While [RFC 0019](./0019-mcp-and-agentic-gateway.md) built the data-plane enforcement primitives (`mcp-auth`, `mcp-router`, `mcp-guardrails`, `mcp-rate-limit`, `mcp-telemetry`), operating them at organizational scale requires a dedicated governance workflow:
 - **Managing hundreds of tools across dozens of agents:** Hand-editing glob lists and per-tool JSON argument regexes in `shunt.toml` does not scale when security teams need to audit "which agents can invoke `postgres__*`?" at a glance.
-- **Turning approval gates into a real human workflow:** Today `mcp-guardrails` checks a static `x-shunt-approved: true` header or external OPA webhook. Teams need an out-of-the-box **Approval Inbox** (Web UI + Slack/Teams/Webhook notifications) where a human reviews the exact agent, tool, and JSON arguments and clicks **Approve** or **Deny** with an auditable rationale.
+- **Turning approval gates into a real human workflow:** Today `mcp-guardrails` checks a static `x-shunt-approved: true` header or external OPA webhook. Teams need an out-of-the-box **Approval Inbox** (Web UI Approval Inbox, with external Slack/Teams/Webhook notifications planned in Future Work) where a human reviews the exact agent, tool, and JSON arguments and clicks **Approve** or **Deny** with an auditable rationale.
 - **Emergency containment:** When an agent suffers indirect prompt injection or enters a destructive loop, security operators need a **one-click Kill-Switch** that immediately terminates the agent's tool access across every `shunt` node without waiting for a topology rollout.
 
 ## 3. Goals & Non-Goals
@@ -105,7 +105,7 @@ Autonomous coding, DevOps, and enterprise agents calling MCP tools (`github__mer
     │                        │                                     │                          │
     │                        │ 3. Cache miss → Channel 3 RPC       │                          │
     │                        │─── POST /cp/v1/mcp/approvals ──────▶│                          │
-    │                        │    (agent, tool, args_redacted,     │─── Slack / UI Inbox ────▶│
+    │                        │    (agent, tool, args_redacted,     │─── Web UI Inbox (SSE) ──▶│
     │                        │     canonical_args_sha256, mode)    │                          │
     │                        │                                     │                          │
     │   [Mode A: Async]      │◀── { status: "pending", id } ───────│                          │
@@ -129,7 +129,7 @@ Autonomous coding, DevOps, and enterprise agents calling MCP tools (`github__mer
    - **Time-boxed session grants** (`scope = "session_tool"`, e.g. 15 min for a specific `(principal_id, mcp_session_id, tool)`) omit argument pinning only when explicitly allowed by the tool's policy (`allow_session_grant = true`).
 3. **Zero Upstream Leakage:** `mcp-router` continues to strip all internal approval headers (`x-shunt-approved`, `x-shunt-approval-id`) before forwarding to upstream MCP servers.
 4. **Fail-Closed Default:** If `shunt-console` is unreachable during a Channel 3 approval call, `mcp-guardrails` **always fails closed** (`-32004` approval unavailable) and never silently allows a gated destructive tool.
-5. **Notification Connectors:** Console pushes interactive approval cards to **Web UI Inbox** (live SSE updates), **Slack** (Block Kit Approve/Deny buttons calling signed webhook callbacks), **Microsoft Teams**, and **generic webhooks**.
+5. **Notification Connectors:** In v1, Console pushes interactive approval cards to the **Web UI Inbox** (live SSE updates via `GET /api/v1/clusters/{cluster}/mcp/approvals/stream`). External **Slack** (Block Kit Approve/Deny buttons calling signed webhook callbacks), **Microsoft Teams**, and **generic external webhook** connectors are deferred to Future Work / out of scope in v1.
 
 ### 4.4 Emergency Kill-Switch & Loop-Breaker Operations (Channel 2: `mcp.kill_switch`)
 
@@ -153,13 +153,15 @@ Autonomous coding, DevOps, and enterprise agents calling MCP tools (`github__mer
 ### 4.5 REST API Endpoints (Summary)
 
 - `GET|PUT|DELETE /api/v1/clusters/{cluster}/mcp/servers/{slug}`
-- `GET /api/v1/clusters/{cluster}/mcp/catalog` (aggregated discovered tools/resources/prompts + schemas)
-- `GET|PUT|DELETE /api/v1/clusters/{cluster}/mcp/agents/{agent_id}` (writes Channel 2 `mcp.agent_acls`)
+- `GET /api/v1/clusters/{cluster}/mcp/catalog`, `PUT|PATCH /api/v1/clusters/{cluster}/mcp/catalog/{id}` (aggregated discovered tools/resources/prompts + schemas & risk tagging)
+- `GET /api/v1/clusters/{cluster}/mcp/agents`, `GET|PUT|DELETE /api/v1/clusters/{cluster}/mcp/agents/{agent_id}` (writes Channel 2 `mcp.agent_acls`)
 - `POST /api/v1/clusters/{cluster}/mcp/policy:test` (dry-run ACL + JSON arg rule evaluation)
-- `GET /api/v1/clusters/{cluster}/mcp/approvals?status=pending|approved|denied|expired`
-- `POST /api/v1/clusters/{cluster}/mcp/approvals/{id}:approve` / `:deny`
-- `GET|POST|DELETE /api/v1/clusters/{cluster}/mcp/kill-switch` (writes Channel 2 `mcp.kill_switch`)
+- `GET /api/v1/clusters/{cluster}/mcp/approvals?status=pending|approved|denied|expired`, `GET /api/v1/clusters/{cluster}/mcp/approvals/stream` (SSE)
+- `GET /api/v1/clusters/{cluster}/mcp/approvals/{id}`, `POST /api/v1/clusters/{cluster}/mcp/approvals/{id}:approve` / `:deny`
+- `GET|POST|DELETE /api/v1/clusters/{cluster}/mcp/kill-switch` (writes Channel 2 `mcp.kill_switch`), `DELETE /api/v1/clusters/{cluster}/mcp/kill-switch/{id}`
+- `GET|POST /api/v1/clusters/{cluster}/mcp/incidents`, `POST /api/v1/clusters/{cluster}/mcp/incidents/{id}:resolve`
 - **Control-Plane Channel 3 Endpoints:**
+  - `POST /cp/v1/nodes/{node_id}/mcp-catalog` (hash-deduplicated node schema discovery)
   - `POST /cp/v1/mcp/approvals` (request approval; supports `mode = "async" | "hold_wait"`)
   - `POST /cp/v1/mcp/approvals/{id}/consume` (mark single-use grant consumed)
 
@@ -183,6 +185,7 @@ Autonomous coding, DevOps, and enterprise agents calling MCP tools (`github__mer
 
 ## 7. Future Work
 
+- **External Approval Notification Connectors:** Push interactive approval cards to Slack (Block Kit signed webhook callbacks), Microsoft Teams, and generic external webhooks.
 - **Risk-Adaptive Auto-Approval Rules:** Policy expressions (e.g., auto-approve `postgres__query` when SQL AST is read-only `SELECT` with `LIMIT <= 100`, escalate writes to human inbox).
 - **Per-User Downstream OAuth Delegation UI:** Manage OAuth app registrations and token-exchange flows so upstream MCP servers act on behalf of the invoking human user rather than a shared service token.
 - **Cross-Agent Blast-Radius Graph:** Visual map showing which LLM virtual keys, MCP agents, and backend MCP servers interact inside shared agent sessions.

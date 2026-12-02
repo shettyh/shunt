@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shunt_plugin_sdk::{
@@ -16,7 +17,7 @@ use tokio::sync::Semaphore;
 
 use crate::multimodal::extract_query_param;
 use crate::multipart::{extract_multipart_text_field, parse_multipart_boundary};
-use crate::pricing::{ModelPricing, PricingCatalog};
+use crate::pricing::{ModelPricing, PricingCatalog, SyncedPricingCatalog};
 use crate::routing::{
     LatencyRoutingConfig, ProviderRoutingPreferences, RoutingCursorTable, TargetHeadroomTable,
     TargetLatencyTable, TargetThroughputTable, ThroughputRoutingConfig, UnknownCostPolicy,
@@ -309,6 +310,9 @@ struct AiModelRouterConfig {
     /// Optional path to an external JSON pricing catalog (Shunt or LiteLLM format).
     #[serde(default)]
     pricing_file: Option<PathBuf>,
+    /// Optional Channel 2 `SyncedTable` namespace (e.g., `"ai.pricing"`) for live pricing overrides.
+    #[serde(default)]
+    pricing_sync_namespace: Option<String>,
     /// Include Shunt's built-in reference model pricing catalog for `strategy = "cost"` (default: true).
     #[serde(default = "default_true")]
     use_builtin_pricing: bool,
@@ -371,6 +375,7 @@ impl Default for AiModelRouterConfig {
             throughput: ThroughputRoutingConfig::default(),
             pricing: HashMap::new(),
             pricing_file: None,
+            pricing_sync_namespace: None,
             use_builtin_pricing: true,
             default_pricing: None,
             unknown_cost_policy: UnknownCostPolicy::Last,
@@ -564,7 +569,7 @@ impl PluginFactory for AiModelRouterFactory {
             validate_targets(self.name(), "batches_targets", &cfg.batches_targets)?;
         }
 
-        let pricing_catalog = PricingCatalog::new_with_file(
+        let base_pricing_catalog = PricingCatalog::new_with_file(
             cfg.pricing,
             cfg.use_builtin_pricing,
             cfg.default_pricing,
@@ -574,6 +579,12 @@ impl PluginFactory for AiModelRouterFactory {
             plugin: self.name().to_owned(),
             message,
         })?;
+        let pricing_sync_namespace = cfg
+            .pricing_sync_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         let uses_strategy = |target: RoutingStrategy| -> bool {
             cfg.strategy == target
@@ -647,8 +658,43 @@ impl PluginFactory for AiModelRouterFactory {
             &cfg.rules,
             &cfg.default_targets,
             &cfg.exposed_models,
-            &pricing_catalog,
+            &base_pricing_catalog,
         );
+        let models_catalog = Arc::new(ArcSwap::from_pointee(CompiledModelsCatalog {
+            models_list_json,
+            models_by_id,
+            catalog_entries,
+        }));
+        let pricing_catalog = if let Some(table) = pricing_sync_namespace
+            .as_deref()
+            .and_then(|ns| ctx.synced_table(ns))
+        {
+            let models_cb = cfg.models.clone();
+            let rules_cb = cfg.rules.clone();
+            let default_targets_cb = cfg.default_targets.clone();
+            let exposed_models_cb = cfg.exposed_models.clone();
+            let models_catalog_cb = Arc::clone(&models_catalog);
+            SyncedPricingCatalog::with_synced_table_observer(
+                base_pricing_catalog,
+                &table,
+                move |active_pricing| {
+                    let (models_list_json, models_by_id, catalog_entries) = compile_models_catalog(
+                        &models_cb,
+                        &rules_cb,
+                        &default_targets_cb,
+                        &exposed_models_cb,
+                        active_pricing,
+                    );
+                    models_catalog_cb.store(Arc::new(CompiledModelsCatalog {
+                        models_list_json,
+                        models_by_id,
+                        catalog_entries,
+                    }));
+                },
+            )
+        } else {
+            SyncedPricingCatalog::from_static(base_pricing_catalog)
+        };
 
         Ok(Arc::new(AiModelRouterPlugin {
             max_body_bytes: cfg.max_body_bytes,
@@ -680,9 +726,7 @@ impl PluginFactory for AiModelRouterFactory {
             default_targets: cfg.default_targets,
             files_targets: cfg.files_targets,
             batches_targets: cfg.batches_targets,
-            models_list_json,
-            models_by_id,
-            catalog_entries,
+            models_catalog,
         }))
     }
 }
@@ -939,6 +983,12 @@ fn resolve_owner_and_targets_for_exposed(
     ("shunt".to_owned(), Vec::new())
 }
 
+struct CompiledModelsCatalog {
+    models_list_json: Bytes,
+    models_by_id: HashMap<String, Bytes>,
+    catalog_entries: Vec<(String, Value)>,
+}
+
 /// Parses incoming AI requests (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`,
 /// `/v1/embeddings`, `GET /v1/models`, `POST /v1/messages/count_tokens`), enforces capability
 /// and context-window guards, applies per-request routing overrides and smart routing strategies
@@ -958,7 +1008,7 @@ pub struct AiModelRouterPlugin {
     end_user_header: Option<HeaderName>,
     latency_cfg: LatencyRoutingConfig,
     throughput_cfg: ThroughputRoutingConfig,
-    pricing_catalog: PricingCatalog,
+    pricing_catalog: SyncedPricingCatalog,
     unknown_cost_policy: UnknownCostPolicy,
     cost_estimated_output_tokens: u64,
     clock: Arc<dyn Clock>,
@@ -974,9 +1024,7 @@ pub struct AiModelRouterPlugin {
     default_targets: Vec<TargetSpec>,
     files_targets: Vec<TargetSpec>,
     batches_targets: Vec<TargetSpec>,
-    models_list_json: Bytes,
-    models_by_id: HashMap<String, Bytes>,
-    catalog_entries: Vec<(String, Value)>,
+    models_catalog: Arc<ArcSwap<CompiledModelsCatalog>>,
 }
 
 impl AiModelRouterPlugin {
@@ -1049,15 +1097,18 @@ impl AiModelRouterPlugin {
                 let now_ms = self.clock.now_ms();
                 table.order_targets(targets, &self.latency_cfg, now_ms, cursor)
             }
-            RoutingStrategy::Cost => order_cost_targets(
-                targets,
-                &self.pricing_catalog,
-                endpoint,
-                requested_model,
-                raw_body,
-                self.cost_estimated_output_tokens,
-                self.unknown_cost_policy,
-            ),
+            RoutingStrategy::Cost => {
+                let pricing = self.pricing_catalog.load();
+                order_cost_targets(
+                    targets,
+                    &pricing,
+                    endpoint,
+                    requested_model,
+                    raw_body,
+                    self.cost_estimated_output_tokens,
+                    self.unknown_cost_policy,
+                )
+            }
             RoutingStrategy::Throughput => {
                 let Some(table) = &self.throughput_table else {
                     return targets;
@@ -1357,9 +1408,10 @@ impl AiModelRouterPlugin {
         // Enforce context-window capability guards when enabled.
         let context_eligible_targets = if self.enforce_context_window && !raw_body.is_empty() {
             let est = estimate_request_tokens(endpoint, raw_body);
+            let pricing = self.pricing_catalog.load();
             let filtered = filter_targets_by_context_window(
                 capable_targets,
-                &self.pricing_catalog,
+                &pricing,
                 &model,
                 est.input_tokens,
                 self.context_window_safety_margin_tokens,
@@ -1531,9 +1583,10 @@ impl HttpPlugin for AiModelRouterPlugin {
         if self.serve_models_endpoint && req.method == Method::GET {
             if path == "/v1/models" || path == "/models" {
                 ctx.insert_ext(DetectedEndpoint(AiEndpointKind::ModelsList));
+                let cat = self.models_catalog.load();
                 let payload = match ctx.get_ext::<AiKeyPolicy>() {
                     Some(policy) if !policy.allowed_models.is_empty() => {
-                        let filtered: Vec<Value> = self
+                        let filtered: Vec<Value> = cat
                             .catalog_entries
                             .iter()
                             .filter(|(id, _)| policy.allows_model(id))
@@ -1542,7 +1595,7 @@ impl HttpPlugin for AiModelRouterPlugin {
                         let list = json!({ "object": "list", "data": filtered });
                         Bytes::from(serde_json::to_vec(&list).unwrap_or_default())
                     }
-                    _ => self.models_list_json.clone(),
+                    _ => cat.models_list_json.clone(),
                 };
                 return HookResult::Ready(Flow::Respond(BufferedResponse::json(
                     StatusCode::OK,
@@ -1571,7 +1624,8 @@ impl HttpPlugin for AiModelRouterPlugin {
                     );
                     return HookResult::Ready(Flow::Respond(resp));
                 }
-                if let Some(model_bytes) = self.models_by_id.get(&decoded_id) {
+                let cat = self.models_catalog.load();
+                if let Some(model_bytes) = cat.models_by_id.get(&decoded_id) {
                     return HookResult::Ready(Flow::Respond(BufferedResponse::json(
                         StatusCode::OK,
                         model_bytes.clone(),

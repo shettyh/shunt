@@ -369,7 +369,7 @@ upstream = "api-backend"
     let (st, _, _) = api_req(
         &http,
         http::Method::POST,
-        &format!("{base_url}/api/v1/clusters/prod-us/revisions/2/rollback"),
+        &format!("{base_url}/api/v1/clusters/prod-us/revisions/2:rollback"),
         Some(&admin_session),
         None,
         Some(json!({ "ring_selector": "*" })),
@@ -551,4 +551,701 @@ upstream = "api-backend"
             .is_some(),
         "LKG state cache must restore Channel 2 entries during console outage!"
     );
+}
+
+#[tokio::test]
+async fn openapi_includes_rfc0024_colon_and_studio_routes_with_zero_legacy_slash_paths() {
+    let (base_url, _store, console_task) = spawn_console_server().await;
+    let http = CoreHttpClient::new_default().unwrap();
+
+    let resp = http
+        .send(HttpRequest::get(
+            format!("{base_url}/api/v1/openapi.json").parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&resp.body).unwrap();
+    let paths = doc["paths"].as_object().expect("openapi paths object");
+
+    for expected in [
+        "/api/v1/plugins/schemas",
+        "/api/v1/clusters/{cluster}",
+        "/api/v1/clusters/{cluster}/listeners",
+        "/api/v1/clusters/{cluster}/listeners/{slug}",
+        "/api/v1/clusters/{cluster}/upstreams",
+        "/api/v1/clusters/{cluster}/upstreams/{slug}",
+        "/api/v1/clusters/{cluster}/route-groups",
+        "/api/v1/clusters/{cluster}/route-groups/{slug}",
+        "/api/v1/clusters/{cluster}/routes",
+        "/api/v1/clusters/{cluster}/routes/{slug}",
+        "/api/v1/clusters/{cluster}/routes:reorder",
+        "/api/v1/clusters/{cluster}/global-plugins",
+        "/api/v1/clusters/{cluster}/global-plugins/{slug}",
+        "/api/v1/clusters/{cluster}/simulate",
+        "/api/v1/clusters/{cluster}/revisions:publish",
+        "/api/v1/clusters/{cluster}/revisions/{rev}:promote",
+        "/api/v1/clusters/{cluster}/revisions/{rev}:rollback",
+        "/api/v1/clusters/{cluster}/revisions/{rev}/diff",
+    ] {
+        assert!(
+            paths.contains_key(expected),
+            "OpenAPI spec missing expected path `{expected}`"
+        );
+    }
+
+    assert!(
+        paths["/api/v1/clusters/{cluster}"].get("put").is_some(),
+        "OpenAPI missing PUT on /api/v1/clusters/{{cluster}}"
+    );
+    assert!(
+        paths["/api/v1/clusters/{cluster}/resources/{kind}/{slug}"]
+            .get("get")
+            .is_some(),
+        "OpenAPI missing GET on /resources/{{kind}}/{{slug}}"
+    );
+
+    for path in paths.keys() {
+        assert!(
+            !path.ends_with("/promote") && !path.ends_with("/rollback"),
+            "legacy slash route `{path}` must not exist in OpenAPI"
+        );
+    }
+
+    console_task.abort();
+}
+
+#[tokio::test]
+async fn rfc0024_studio_simulate_diff_reorder_and_colon_actions_e2e() {
+    let (base_url, store, console_task) = spawn_console_server().await;
+    let http = CoreHttpClient::new_default().unwrap();
+
+    let (st, _, boot) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/setup/bootstrap"),
+        None,
+        None,
+        Some(json!({
+            "admin_email": "ops@acme.io",
+            "admin_name": "Ops Admin",
+            "admin_password": "super-secret-password",
+            "org_slug": "acme",
+            "org_name": "Acme Corp",
+            "cluster_slug": "prod",
+            "cluster_name": "Prod",
+            "environment": "production",
+            "auto_publish": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin = boot["session_token"].as_str().unwrap().to_owned();
+
+    // 1. /api/v1/plugins/schemas requires auth and filters by pack.
+    let (st_unauth, _, _) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/plugins/schemas"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_all, _, schemas_all) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/plugins/schemas"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::OK);
+    assert_eq!(schemas_all.as_array().unwrap().len(), 30);
+
+    let (st_ai, _, schemas_ai) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/plugins/schemas?pack=ai"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_ai, StatusCode::OK);
+    assert_eq!(schemas_ai.as_array().unwrap().len(), 11);
+
+    let (st_bad_pack, _, _) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/plugins/schemas?pack=bogus"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_pack, StatusCode::BAD_REQUEST);
+
+    // 2. PUT /api/v1/clusters/{cluster} with ETag/If-Match.
+    let (st_get_cls, cls_hdrs, _) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/clusters/prod"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_get_cls, StatusCode::OK);
+    let cls_etag = cls_hdrs
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_upd_cls, _, upd_cls) = api_req(
+        &http,
+        http::Method::PUT,
+        &format!("{base_url}/api/v1/clusters/prod"),
+        Some(&admin),
+        Some(&cls_etag),
+        Some(json!({ "description": "Primary edge", "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(st_upd_cls, StatusCode::OK);
+    assert_eq!(upd_cls["description"], "Primary edge");
+    assert_eq!(upd_cls["environment"], "staging");
+
+    // 3. Typed resource CRUD + routes:reorder changing POST /simulate winner.
+    let (st, _, _) = api_req(
+        &http,
+        http::Method::PUT,
+        &format!("{base_url}/api/v1/clusters/prod/upstreams/svc"),
+        Some(&admin),
+        None,
+        Some(json!({ "spec": { "name": "svc", "endpoints": ["http://127.0.0.1:9001"] } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = api_req(
+        &http,
+        http::Method::PUT,
+        &format!("{base_url}/api/v1/clusters/prod/routes/broad_api"),
+        Some(&admin),
+        None,
+        Some(json!({
+            "spec": { "id": "broad_api", "path_prefix": "/api", "upstream": "svc" },
+            "sort_order": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = api_req(
+        &http,
+        http::Method::PUT,
+        &format!("{base_url}/api/v1/clusters/prod/routes/exact_health"),
+        Some(&admin),
+        None,
+        Some(json!({
+            "spec": { "id": "exact_health", "path_exact": "/api/health", "upstream": "svc" },
+            "sort_order": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Before reorder: broad_api wins first-match-wins (and shadowed warning is emitted).
+    let (st, _, sim1) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/clusters/prod/simulate"),
+        Some(&admin),
+        None,
+        Some(json!({ "target": "draft", "method": "GET", "path": "/api/health" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sim1["matched_route_id"], "broad_api");
+    assert!(!sim1["shadowing_warnings"].as_array().unwrap().is_empty());
+
+    // Reorder routes using canonical `{ "order": [...] }` body with If-Match from GET /routes.
+    let (st_routes, routes_hdrs, _) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/clusters/prod/routes"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_routes, StatusCode::OK);
+    let routes_etag = routes_hdrs
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_reord, _, reordered) = api_req(
+        &http,
+        http::Method::PUT,
+        &format!("{base_url}/api/v1/clusters/prod/routes:reorder"),
+        Some(&admin),
+        Some(&routes_etag),
+        Some(json!({ "order": ["exact_health", "broad_api"] })),
+    )
+    .await;
+    assert_eq!(st_reord, StatusCode::OK);
+    assert_eq!(reordered[0]["slug"], "exact_health");
+
+    let (st, _, sim2) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/clusters/prod/simulate"),
+        Some(&admin),
+        None,
+        Some(json!({ "target": "draft", "method": "GET", "path": "/api/health" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sim2["matched_route_id"], "exact_health");
+    assert!(sim2["shadowing_warnings"].as_array().unwrap().is_empty());
+
+    // 4. Legacy slash routes are removed (must NOT route to promote/rollback).
+    let (st_legacy, _, _) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/clusters/prod/revisions/1/promote"),
+        Some(&admin),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_legacy, StatusCode::NOT_FOUND);
+
+    // Colon-action :promote works and leaves Channel 2 untouched.
+    let (st_pub2, _, _) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/clusters/prod/revisions:publish"),
+        Some(&admin),
+        None,
+        Some(json!({ "ring_selector": "ring=canary", "notes": "rev2" })),
+    )
+    .await;
+    assert_eq!(st_pub2, StatusCode::CREATED);
+
+    let (st_prom, _, prom_cls) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/clusters/prod/revisions/2:promote"),
+        Some(&admin),
+        None,
+        Some(json!({ "ring_selector": "*" })),
+    )
+    .await;
+    assert_eq!(st_prom, StatusCode::OK);
+    assert_eq!(prom_cls["ring_assignments"]["*"], 2);
+
+    // 5. Revision diff with secret redaction.
+    let (st_diff, _, diff) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/clusters/prod/revisions/2/diff?against=1"),
+        Some(&admin),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_diff, StatusCode::OK);
+    assert_eq!(diff["revision"], "2");
+    assert_eq!(diff["against"], "1");
+    assert!(
+        diff["unified_toml_diff"]
+            .as_str()
+            .unwrap()
+            .contains("exact_health")
+    );
+    assert!(diff["structured"]["summary"]["added"].as_u64().unwrap() >= 3);
+
+    drop(store);
+    console_task.abort();
+}
+
+#[tokio::test]
+async fn cluster_scoped_principals_list_orgs_and_enforce_isolation() {
+    let (base_url, store, console_task) = spawn_console_server().await;
+    let http = CoreHttpClient::new_default().unwrap();
+
+    // Bootstrap org `org-a` with `cls-1`
+    let (st, _, boot) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/setup/bootstrap"),
+        None,
+        None,
+        Some(json!({
+            "admin_email": "super@acme.io",
+            "admin_name": "Super Admin",
+            "admin_password": "super-secret-password",
+            "org_slug": "org-a",
+            "org_name": "Org A",
+            "cluster_slug": "cls-1",
+            "cluster_name": "Cluster 1",
+            "environment": "production",
+            "auto_publish": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "bootstrap: {boot}");
+    let admin = boot["session_token"].as_str().unwrap().to_owned();
+    let cls1_id = boot["cluster"]["id"].as_str().unwrap().to_owned();
+
+    // Create second cluster `cls-2` in `org-a`
+    let (st, _, cls2) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/orgs/org-a/clusters"),
+        Some(&admin),
+        None,
+        Some(json!({
+            "slug": "cls-2",
+            "name": "Cluster 2",
+            "environment": "staging"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "cls-2: {cls2}");
+
+    // Create second org `org-b` with `cls-b`
+    let (st, _, org_b) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/orgs"),
+        Some(&admin),
+        None,
+        Some(json!({
+            "slug": "org-b",
+            "name": "Org B"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "org-b: {org_b}");
+    let (st, _, cls_b) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/orgs/org-b/clusters"),
+        Some(&admin),
+        None,
+        Some(json!({
+            "slug": "cls-b",
+            "name": "Cluster B",
+            "environment": "production"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "cls-b: {cls_b}");
+
+    // Helper: create user with an initial role binding, then replace with strictly cluster-scoped binding
+    async fn create_cluster_scoped_user(
+        http: &CoreHttpClient,
+        store: &ConsoleStore,
+        base_url: &str,
+        admin: &str,
+        email: &str,
+        role: &str,
+        cluster_id: &str,
+    ) -> String {
+        let org_id = store.get_org_by_slug("org-a").await.unwrap().id;
+        let (st, _, created) = api_req(
+            http,
+            http::Method::POST,
+            &format!("{base_url}/api/v1/orgs/org-a/users"),
+            Some(admin),
+            None,
+            Some(json!({
+                "email": email,
+                "display_name": email,
+                "password": "user-password-123",
+                "role": "auditor"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create user {email}: {created}");
+        let uid = created["user"]["id"].as_str().unwrap().to_owned();
+        let initial_rb = created["bindings"][0]["id"].as_str().unwrap().to_owned();
+        store
+            .delete_role_binding(
+                &org_id,
+                &initial_rb,
+                &shunt_console_core::AuditActor::system("test"),
+            )
+            .await
+            .unwrap();
+
+        let (st, _, rb) = api_req(
+            http,
+            http::Method::POST,
+            &format!("{base_url}/api/v1/orgs/org-a/role-bindings"),
+            Some(admin),
+            None,
+            Some(json!({
+                "user_id": uid,
+                "role": role,
+                "cluster_id": cluster_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bind {email}: {rb}");
+
+        let (st, hdrs, body) = api_req(
+            http,
+            http::Method::POST,
+            &format!("{base_url}/api/v1/auth/login"),
+            None,
+            None,
+            Some(json!({ "email": email, "password": "user-password-123" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "login {email}: {body}");
+        hdrs.get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("shunt_console_session=")
+            .unwrap()
+            .to_owned()
+    }
+
+    let cls1_op = create_cluster_scoped_user(
+        &http,
+        &store,
+        &base_url,
+        &admin,
+        "cls1-op@acme.io",
+        "cluster_operator",
+        &cls1_id,
+    )
+    .await;
+    let cls1_auditor = create_cluster_scoped_user(
+        &http,
+        &store,
+        &base_url,
+        &admin,
+        "cls1-aud@acme.io",
+        "auditor",
+        &cls1_id,
+    )
+    .await;
+
+    for (label, cookie) in [
+        ("ClusterOperator", cls1_op.as_str()),
+        ("Auditor", cls1_auditor.as_str()),
+    ] {
+        // GET /api/v1/orgs returns ONLY org-a (not org-b)
+        let (st, _, orgs) = api_req(
+            &http,
+            http::Method::GET,
+            &format!("{base_url}/api/v1/orgs"),
+            Some(cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} GET /orgs: {orgs}");
+        let org_slugs: Vec<&str> = orgs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(org_slugs, vec!["org-a"], "{label} visible orgs");
+
+        // GET /api/v1/orgs/org-a/clusters returns ONLY cls-1 (never cls-2)
+        let (st, _, clusters) = api_req(
+            &http,
+            http::Method::GET,
+            &format!("{base_url}/api/v1/orgs/org-a/clusters"),
+            Some(cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{label} GET /org-a/clusters: {clusters}"
+        );
+        let cluster_slugs: Vec<&str> = clusters
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(cluster_slugs, vec!["cls-1"], "{label} visible clusters");
+
+        // Bound cluster cls-1 -> 200
+        let (st, _, _) = api_req(
+            &http,
+            http::Method::GET,
+            &format!("{base_url}/api/v1/clusters/cls-1"),
+            Some(cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} GET /clusters/cls-1");
+
+        // GET /api/v1/orgs/org-b/clusters filters out all unbound org-b clusters -> empty []
+        let (st, _, org_b_clusters) = api_req(
+            &http,
+            http::Method::GET,
+            &format!("{base_url}/api/v1/orgs/org-b/clusters"),
+            Some(cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} GET /org-b/clusters");
+        assert!(
+            org_b_clusters.as_array().unwrap().is_empty(),
+            "{label} must see 0 clusters in org-b, got {org_b_clusters}"
+        );
+
+        // Unbound cluster cls-2, org-wide teams & secrets, and cross-org org-b resources -> 403
+        for forbidden_path in [
+            "/api/v1/clusters/cls-2",
+            "/api/v1/orgs/org-a/teams",
+            "/api/v1/orgs/org-a/secrets",
+            "/api/v1/orgs/org-b/teams",
+            "/api/v1/orgs/org-b/secrets",
+            "/api/v1/clusters/cls-b",
+            "/api/v1/audit/admin?org=org-a",
+            "/api/v1/audit/admin?org=org-b",
+            "/api/v1/audit/admin?cluster=cls-2",
+            "/api/v1/audit/admin?cluster=cls-b",
+        ] {
+            let (st, _, body) = api_req(
+                &http,
+                http::Method::GET,
+                &format!("{base_url}{forbidden_path}"),
+                Some(cookie),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "{label} must get 403 on {forbidden_path}, got {st}: {body}"
+            );
+        }
+
+        // GET /api/v1/audit/admin MUST return ONLY entries scoped to (org-a, cls-1)
+        let org_a_id = store.get_org_by_slug("org-a").await.unwrap().id;
+        let (st, _, audit_entries) = api_req(
+            &http,
+            http::Method::GET,
+            &format!("{base_url}/api/v1/audit/admin?limit=500"),
+            Some(cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{label} GET /audit/admin: {audit_entries}"
+        );
+        let entries = audit_entries.as_array().unwrap();
+        assert!(
+            !entries.is_empty(),
+            "{label} should see cls-1 creation audit entry"
+        );
+        for entry in entries {
+            assert_eq!(
+                entry["org_id"].as_str(),
+                Some(org_a_id.as_str()),
+                "{label} leaked cross-org audit entry: {entry}"
+            );
+            assert_eq!(
+                entry["cluster_id"].as_str(),
+                Some(cls1_id.as_str()),
+                "{label} leaked non-cls-1 audit entry: {entry}"
+            );
+        }
+
+        // Filtering explicitly to bound cluster ?cluster=cls-1 -> 200 OK with same isolation
+        let (st, _, cls1_audit) = api_req(
+            &http,
+            http::Method::GET,
+            &format!("{base_url}/api/v1/audit/admin?cluster=cls-1"),
+            Some(cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        for entry in cls1_audit.as_array().unwrap() {
+            assert_eq!(entry["org_id"].as_str(), Some(org_a_id.as_str()));
+            assert_eq!(entry["cluster_id"].as_str(), Some(cls1_id.as_str()));
+        }
+    }
+
+    // Org-scoped Auditor in org-a sees ONLY org-a entries (never org-b), and gets 403 on ?org=org-b
+    let org_a_id = store.get_org_by_slug("org-a").await.unwrap().id;
+    let (st, _, org_a_tok) = api_req(
+        &http,
+        http::Method::POST,
+        &format!("{base_url}/api/v1/orgs/org-a/api-tokens"),
+        Some(&admin),
+        None,
+        Some(json!({ "name": "org-a-auditor-tok", "role": "auditor" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let org_a_aud_tok = org_a_tok["plaintext_token"].as_str().unwrap();
+
+    let (st, _, org_a_audit) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/audit/admin?limit=500"),
+        Some(org_a_aud_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let org_a_entries = org_a_audit.as_array().unwrap();
+    assert!(!org_a_entries.is_empty());
+    for entry in org_a_entries {
+        assert_eq!(
+            entry["org_id"].as_str(),
+            Some(org_a_id.as_str()),
+            "org-a auditor leaked non-org-a audit entry: {entry}"
+        );
+    }
+
+    let (st_cross, _, _) = api_req(
+        &http,
+        http::Method::GET,
+        &format!("{base_url}/api/v1/audit/admin?org=org-b"),
+        Some(org_a_aud_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_cross, StatusCode::FORBIDDEN);
+
+    drop(store);
+    console_task.abort();
 }

@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Blocks,
   GitBranch,
   History,
@@ -49,7 +50,8 @@ import { McpGatewayPage } from './pages/McpGatewayPage';
 import { RoutesPage } from './pages/RoutesPage';
 import { FleetPage } from './pages/FleetPage';
 import { ReleasesPage } from './pages/ReleasesPage';
-import { SecurityPage } from './pages/SecurityPage';
+import { SecurityPage, SecurityTab } from './pages/SecurityPage';
+import { TracesPage } from './pages/TracesPage';
 
 function ConsoleAppInner() {
   const toast = useToast();
@@ -61,13 +63,28 @@ function ConsoleAppInner() {
 
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [selectedOrgSlug, setSelectedOrgSlug] = useState<string>('');
+  const [orgError, setOrgError] = useState<string | null>(null);
   const [clusters, setClusters] = useState<Cluster[]>([]);
   const [selectedClusterSlug, setSelectedClusterSlug] = useState<string>('');
+  const [clustersLoading, setClustersLoading] = useState(false);
+  const [clustersError, setClustersError] = useState<string | null>(null);
 
   // Shared cluster topology state (powers AI Gateway, MCP Gateway, Routes, Releases, API Drawer & floating Publish bar)
-  const [resources, setResources] = useState<TopologyResource[]>([]);
-  const [validation, setValidation] = useState<ValidateDraftResult | null>(null);
-  const [revisions, setRevisions] = useState<TopologyRevision[]>([]);
+  const [workspace, setWorkspace] = useState<{
+    clusterSlug: string;
+    resources: TopologyResource[];
+    validation: ValidateDraftResult | null;
+    revisions: TopologyRevision[];
+    error: string | null;
+  }>({
+    clusterSlug: '',
+    resources: [],
+    validation: null,
+    revisions: [],
+    error: null,
+  });
+  const workspaceReqIdRef = useRef(0);
+  const clustersReqIdRef = useRef(0);
 
   const [section, setSection] = useState<NavSection>('overview');
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
@@ -78,18 +95,33 @@ function ConsoleAppInner() {
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [apiDrawerOpen, setApiDrawerOpen] = useState(false);
   const [apiDrawerPrefillKey, setApiDrawerPrefillKey] = useState<string | undefined>(undefined);
+  const [traceDeepLink, setTraceDeepLink] = useState<{
+    traceId?: string;
+    clusterId?: string;
+    routeId?: string;
+    nonce: number;
+  } | null>(null);
+  const [securityDeepLink, setSecurityDeepLink] = useState<{
+    tab?: SecurityTab;
+    traceId?: string;
+    nonce: number;
+  } | null>(null);
 
   // Publish Release Modal
   const [publishOpen, setPublishOpen] = useState(false);
   const [pubRing, setPubRing] = useState('*');
   const [pubNotes, setPubNotes] = useState('');
+  const [pubStrict, setPubStrict] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
 
   // Create Cluster Modal
   const [newClusterOpen, setNewClusterOpen] = useState(false);
   const [ncName, setNcName] = useState('');
   const [ncSlug, setNcSlug] = useState('');
   const [ncEnv, setNcEnv] = useState('staging');
+  const [creatingCluster, setCreatingCluster] = useState(false);
+  const [newClusterError, setNewClusterError] = useState<string | null>(null);
 
   const toggleRail = () => {
     setRailCollapsed((prev) => {
@@ -108,15 +140,23 @@ function ConsoleAppInner() {
         setMe(null);
         return;
       }
+      let whoami: MeResponse;
       try {
-        const whoami = await api.getMe();
+        whoami = await api.getMe();
         setMe(whoami);
+      } catch {
+        setMe(null);
+        return;
+      }
+      try {
+        setOrgError(null);
         const orgList = await api.listOrgs();
         setOrgs(orgList);
         const targetOrg = orgList[0]?.slug || '';
         setSelectedOrgSlug((prev) => (orgList.some((o) => o.slug === prev) ? prev : targetOrg));
-      } catch {
-        setMe(null);
+      } catch (err) {
+        setOrgs([]);
+        setOrgError(err instanceof ApiProblemError ? err.message : 'Failed to load organizations');
       }
     } finally {
       setBooting(false);
@@ -129,14 +169,24 @@ function ConsoleAppInner() {
 
   const loadClusters = useCallback(async (orgSlug: string) => {
     if (!orgSlug) return;
+    const reqId = ++clustersReqIdRef.current;
+    setClustersLoading(true);
+    setClustersError(null);
     try {
       const list = await api.listClusters(orgSlug);
+      if (reqId !== clustersReqIdRef.current) return;
       setClusters(list);
       setSelectedClusterSlug((prev) =>
         list.some((c) => c.slug === prev) ? prev : list[0]?.slug || ''
       );
-    } catch {
+    } catch (err) {
+      if (reqId !== clustersReqIdRef.current) return;
       setClusters([]);
+      setClustersError(err instanceof ApiProblemError ? err.message : 'Failed to load clusters');
+    } finally {
+      if (reqId === clustersReqIdRef.current) {
+        setClustersLoading(false);
+      }
     }
   }, []);
 
@@ -148,21 +198,72 @@ function ConsoleAppInner() {
 
   const loadClusterWorkspace = useCallback(async (clusterSlug: string) => {
     if (!clusterSlug) return;
-    const [res, val, revs] = await Promise.all([
-      api.listResources(clusterSlug).catch(() => []),
-      api.validateDraft(clusterSlug).catch(() => null),
-      api.listRevisions(clusterSlug).catch(() => []),
+    const reqId = ++workspaceReqIdRef.current;
+    const [resOutcome, valOutcome, revsOutcome] = await Promise.allSettled([
+      api.listResources(clusterSlug),
+      api.validateDraft(clusterSlug),
+      api.listRevisions(clusterSlug),
     ]);
-    setResources(res);
-    setValidation(val);
-    setRevisions(revs);
+    if (reqId !== workspaceReqIdRef.current) return;
+
+    const errors: string[] = [];
+    const resources =
+      resOutcome.status === 'fulfilled'
+        ? resOutcome.value
+        : (errors.push(
+            resOutcome.reason instanceof ApiProblemError
+              ? resOutcome.reason.message
+              : 'Failed to load topology resources'
+          ),
+          []);
+    const validation =
+      valOutcome.status === 'fulfilled'
+        ? valOutcome.value
+        : (valOutcome.reason instanceof ApiProblemError && valOutcome.reason.status === 403
+            ? null
+            : errors.push(
+                valOutcome.reason instanceof ApiProblemError
+                  ? valOutcome.reason.message
+                  : 'Failed to validate draft'
+              ),
+          null);
+    const revisions =
+      revsOutcome.status === 'fulfilled'
+        ? revsOutcome.value
+        : (revsOutcome.reason instanceof ApiProblemError && revsOutcome.reason.status === 403
+            ? null
+            : errors.push(
+                revsOutcome.reason instanceof ApiProblemError
+                  ? revsOutcome.reason.message
+                  : 'Failed to load revisions'
+              ),
+          []);
+
+    setWorkspace({
+      clusterSlug,
+      resources,
+      validation,
+      revisions,
+      error: errors.length > 0 ? errors[0] : null,
+    });
   }, []);
 
+  const prevSectionRef = useRef(section);
   useEffect(() => {
     if (me && selectedClusterSlug) {
-      loadClusterWorkspace(selectedClusterSlug);
+      void loadClusterWorkspace(selectedClusterSlug);
     }
-  }, [me, selectedClusterSlug, loadClusterWorkspace]);
+    if (prevSectionRef.current !== section) {
+      prevSectionRef.current = section;
+      if (
+        me &&
+        selectedOrgSlug &&
+        (section === 'overview' || section === 'releases' || section === 'fleet')
+      ) {
+        void loadClusters(selectedOrgSlug);
+      }
+    }
+  }, [me, selectedOrgSlug, selectedClusterSlug, section, loadClusterWorkspace, loadClusters]);
 
   // Global keyboard shortcut: Cmd+K / Ctrl+K
   useEffect(() => {
@@ -178,6 +279,12 @@ function ConsoleAppInner() {
 
   const currentOrg = orgs.find((o) => o.slug === selectedOrgSlug) || orgs[0];
   const currentCluster = clusters.find((c) => c.slug === selectedClusterSlug) || clusters[0];
+  const workspaceMatchesCluster = Boolean(
+    currentCluster && workspace.clusterSlug === currentCluster.slug
+  );
+  const resources = workspaceMatchesCluster ? workspace.resources : [];
+  const validation = workspaceMatchesCluster ? workspace.validation : null;
+  const revisions = workspaceMatchesCluster ? workspace.revisions : [];
 
   const hasPendingChanges = useMemo(() => {
     if (!validation || !currentCluster) return false;
@@ -195,18 +302,28 @@ function ConsoleAppInner() {
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentCluster) return;
+    const cleanRing = pubRing.trim();
+    if (!cleanRing) {
+      setPublishError('Rollout ring selector is required (e.g. * or ring=canary).');
+      return;
+    }
+    setPublishError(null);
     setPublishing(true);
     try {
       const rev = await api.publishRevision(currentCluster.slug, {
-        ring_selector: pubRing.trim() || '*',
+        ring_selector: cleanRing,
         notes: pubNotes.trim(),
+        strict: pubStrict,
       });
-      toast.push(`Published Release v${rev.revision} to ring "${pubRing || '*'}"`);
+      toast.push(`Published Release v${rev.revision} to ring "${cleanRing}"`);
       setPublishOpen(false);
       setPubNotes('');
+      setPubStrict(false);
       await refreshAll();
     } catch (err) {
-      toast.push(err instanceof ApiProblemError ? err.message : String(err), 'error');
+      const msg = err instanceof ApiProblemError ? err.message : String(err);
+      setPublishError(msg);
+      toast.push(msg, 'error');
     } finally {
       setPublishing(false);
     }
@@ -215,28 +332,100 @@ function ConsoleAppInner() {
   const handleCreateCluster = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedOrgSlug) return;
+    const cleanName = ncName.trim();
+    const cleanSlug = slugify(ncSlug || cleanName);
+    if (!cleanName) {
+      setNewClusterError('Cluster name is required.');
+      return;
+    }
+    if (!cleanSlug) {
+      setNewClusterError('Cluster slug is required.');
+      return;
+    }
+    setNewClusterError(null);
+    setCreatingCluster(true);
     try {
       const created = await api.createCluster(selectedOrgSlug, {
-        slug: slugify(ncSlug || ncName),
-        name: ncName.trim(),
+        slug: cleanSlug,
+        name: cleanName,
         environment: ncEnv,
       });
       toast.push(`Created cluster "${created.name}"`);
       setNewClusterOpen(false);
       setNcName('');
       setNcSlug('');
+      setNcEnv('staging');
       await loadClusters(selectedOrgSlug);
       setSelectedClusterSlug(created.slug);
     } catch (err) {
-      toast.push(err instanceof ApiProblemError ? err.message : String(err), 'error');
+      const msg = err instanceof ApiProblemError ? err.message : String(err);
+      setNewClusterError(msg);
+      toast.push(msg, 'error');
+    } finally {
+      setCreatingCluster(false);
     }
   };
 
   const handleLogout = async () => {
-    await api.logout();
-    setMe(null);
-    toast.push('Signed out');
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if server logout call fails
+    } finally {
+      setMe(null);
+      setOrgs([]);
+      setSelectedOrgSlug('');
+      setOrgError(null);
+      setClusters([]);
+      setSelectedClusterSlug('');
+      setClustersError(null);
+      setWorkspace({ clusterSlug: '', resources: [], validation: null, revisions: [], error: null });
+      setSection('overview');
+      setTraceDeepLink(null);
+      setSecurityDeepLink(null);
+      setMobileMenuOpen(false);
+      setPaletteOpen(false);
+      setConnectModalOpen(false);
+      setApiDrawerOpen(false);
+      setApiDrawerPrefillKey(undefined);
+      setPublishOpen(false);
+      setPubRing('*');
+      setPubNotes('');
+      setPubStrict(false);
+      setPublishError(null);
+      setNewClusterOpen(false);
+      setNcName('');
+      setNcSlug('');
+      setNcEnv('staging');
+      setNewClusterError(null);
+      toast.push('Signed out');
+    }
   };
+
+  const openTraceInExplorer = useCallback(
+    (traceId: string, clusterId?: string) => {
+      if (clusterId) {
+        const match = clusters.find((c) => c.id === clusterId || c.slug === clusterId);
+        if (match) setSelectedClusterSlug(match.slug);
+      }
+      setTraceDeepLink({ traceId, clusterId, nonce: Date.now() });
+      setSection('traces');
+    },
+    [clusters]
+  );
+
+  const openRouteInTraces = useCallback((routeId: string) => {
+    setTraceDeepLink({ routeId, nonce: Date.now() });
+    setSection('traces');
+  }, []);
+
+  const openSecurityAuditForTrace = useCallback((traceId: string) => {
+    setSecurityDeepLink({ tab: 'security', traceId, nonce: Date.now() });
+    setSection('security');
+  }, []);
+
+  const consumeTraceDeepLink = useCallback(() => setTraceDeepLink(null), []);
+  const consumeSecurityDeepLink = useCallback(() => setSecurityDeepLink(null), []);
 
   if (booting) {
     return (
@@ -257,6 +446,7 @@ function ConsoleAppInner() {
     { id: 'ai', label: 'AI Gateway', group: 'Gateway', icon: <Sparkles size={16} strokeWidth={1.75} /> },
     { id: 'mcp', label: 'MCP Gateway', group: 'Gateway', icon: <Blocks size={16} strokeWidth={1.75} /> },
     { id: 'routes', label: 'HTTP Routes', group: 'Gateway', icon: <GitBranch size={16} strokeWidth={1.75} /> },
+    { id: 'traces', label: 'Traces', group: 'Operations', icon: <Activity size={16} strokeWidth={1.75} /> },
     { id: 'fleet', label: 'Fleet', group: 'Operations', icon: <Server size={16} strokeWidth={1.75} /> },
     { id: 'releases', label: 'Releases', group: 'Operations', icon: <History size={16} strokeWidth={1.75} /> },
     { id: 'security', label: 'Security', group: 'Operations', icon: <Shield size={16} strokeWidth={1.75} /> },
@@ -277,14 +467,17 @@ function ConsoleAppInner() {
 
   const userInitial = (me?.user?.display_name || me?.actor_id || 'A').slice(0, 1).toUpperCase();
 
-  const renderSidebar = (collapsed: boolean) => (
+  const renderSidebar = (collapsed: boolean, isMobileDrawer = false) => (
     <div className="flex flex-col h-full select-none py-3 px-2.5">
       {/* Top Brand + Collapse */}
-      <div className={`flex items-center ${collapsed ? 'justify-center' : 'justify-between px-1.5'} mb-4`}>
+      <div className={`flex items-center ${collapsed ? 'justify-center' : 'justify-between px-1.5'} mb-3`}>
         <button
           type="button"
-          onClick={() => setSection('overview')}
-          className="flex items-center gap-2.5 bg-transparent border-0 cursor-pointer p-0 text-left"
+          onClick={() => {
+            setSection('overview');
+            if (isMobileDrawer) setMobileMenuOpen(false);
+          }}
+          className="flex items-center gap-2.5 bg-transparent border-0 cursor-pointer p-0 text-left min-w-0"
           title="Shunt Console"
         >
           <ShuntMark size={26} />
@@ -293,7 +486,7 @@ function ConsoleAppInner() {
               <div className="font-semibold text-[14px] tracking-tight leading-none" style={{ color: 'var(--ink)' }}>
                 Shunt
               </div>
-              <div className="mono text-[10.5px] mt-0.5 leading-none" style={{ color: 'var(--ink-muted)' }}>
+              <div className="mono text-[10.5px] mt-0.5 leading-none truncate" style={{ color: 'var(--ink-muted)' }}>
                 {currentOrg?.slug || 'console'}
               </div>
             </div>
@@ -301,17 +494,67 @@ function ConsoleAppInner() {
         </button>
 
         {!collapsed && (
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            className="btn-ghost p-1.5"
-            style={{ color: 'var(--ink-muted)' }}
-            title="Quick jump (⌘K)"
-          >
-            <Search size={14} />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (isMobileDrawer) setMobileMenuOpen(false);
+                setPaletteOpen(true);
+              }}
+              className="btn-ghost p-1.5"
+              style={{ color: 'var(--ink-muted)' }}
+              title="Quick jump (⌘K)"
+              aria-label="Open command palette"
+            >
+              <Search size={14} />
+            </button>
+            {isMobileDrawer && (
+              <button
+                type="button"
+                className="btn-ghost p-1.5"
+                style={{ color: 'var(--ink-muted)' }}
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation menu"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
         )}
       </div>
+
+      {!collapsed && orgs.length > 1 && (
+        <div className="px-1.5 mb-3">
+          <select
+            aria-label="Switch organization"
+            className="input-base mono text-[11.5px] py-1"
+            value={currentOrg?.slug || ''}
+            onChange={(e) => {
+              setSelectedOrgSlug(e.target.value);
+              setSelectedClusterSlug('');
+            }}
+          >
+            {orgs.map((o) => (
+              <option key={o.id} value={o.slug}>
+                {o.name} ({o.slug})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {collapsed && (
+        <button
+          type="button"
+          onClick={() => setPaletteOpen(true)}
+          className="flex w-full items-center justify-center px-0 h-8 mb-2 rounded-lg btn-ghost"
+          style={{ color: 'var(--ink-muted)' }}
+          title="Quick jump (⌘K)"
+          aria-label="Open command palette"
+        >
+          <Search size={15} />
+        </button>
+      )}
 
       {/* Product-First Navigation */}
       <nav className="flex-1 space-y-4 overflow-y-auto">
@@ -419,18 +662,31 @@ function ConsoleAppInner() {
               </div>
             )}
           </div>
-          {!collapsed && (
+          {!collapsed ? (
             <button
               type="button"
               onClick={handleLogout}
               title="Sign out"
+              aria-label="Sign out"
               className="btn-ghost p-1.5"
               style={{ color: 'var(--ink-muted)' }}
             >
               <LogOut size={14} />
             </button>
-          )}
+          ) : null}
         </div>
+        {collapsed && (
+          <button
+            type="button"
+            onClick={handleLogout}
+            title="Sign out"
+            aria-label="Sign out"
+            className="flex w-full items-center justify-center px-0 h-8 rounded-lg btn-ghost"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            <LogOut size={14} />
+          </button>
+        )}
       </div>
     </div>
   );
@@ -456,14 +712,7 @@ function ConsoleAppInner() {
           }}
         >
           <aside className="w-60 h-full relative" style={{ background: 'var(--shell)' }}>
-            <button
-              type="button"
-              className="btn-ghost p-1.5 absolute top-3 right-3"
-              onClick={() => setMobileMenuOpen(false)}
-            >
-              <X size={16} />
-            </button>
-            {renderSidebar(false)}
+            {renderSidebar(false, true)}
           </aside>
         </div>
       )}
@@ -489,15 +738,74 @@ function ConsoleAppInner() {
         </div>
 
         <main className="app-sheet flex-1 min-h-[calc(100vh-20px)] flex flex-col overflow-hidden relative">
-          {!currentOrg || !currentCluster || !headerCtx ? (
+          {orgError ? (
+            <div className="p-12 sm:p-16 text-center space-y-3">
+              <div className="font-semibold text-[15px]" style={{ color: 'var(--danger)' }}>
+                Failed to load organizations
+              </div>
+              <div className="text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                {orgError}
+              </div>
+              <button type="button" className="btn btn-primary" onClick={() => void hydrateSession()}>
+                Retry
+              </button>
+            </div>
+          ) : clustersError ? (
+            <div className="p-12 sm:p-16 text-center space-y-3">
+              <div className="font-semibold text-[15px]" style={{ color: 'var(--danger)' }}>
+                Failed to load clusters
+              </div>
+              <div className="text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                {clustersError}
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => selectedOrgSlug && void loadClusters(selectedOrgSlug)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : clustersLoading && !currentCluster ? (
+            <div className="p-16 text-center text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+              Loading clusters…
+            </div>
+          ) : !currentOrg || !currentCluster || !headerCtx ? (
             <div className="p-16 text-center space-y-3">
               <div className="font-semibold text-[15px]">No clusters found</div>
-              <button type="button" className="btn btn-primary" onClick={() => setNewClusterOpen(true)}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setNewClusterError(null);
+                  setNewClusterOpen(true);
+                }}
+              >
                 Create First Cluster
               </button>
             </div>
           ) : (
             <div className="flex-1 pb-20">
+              {workspaceMatchesCluster && workspace.error && (
+                <div
+                  role="alert"
+                  className="px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+                  style={{
+                    background: 'var(--danger-soft)',
+                    borderBottom: '1px solid var(--danger-border)',
+                    color: 'var(--danger)',
+                  }}
+                >
+                  <span>Failed to load cluster workspace: {workspace.error}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void loadClusterWorkspace(currentCluster.slug)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               {section === 'overview' && (
                 <OverviewPage
                   cluster={currentCluster}
@@ -512,6 +820,7 @@ function ConsoleAppInner() {
                     setConnectModalOpen(true);
                   }}
                   onPublish={() => setPublishOpen(true)}
+                  onInspectRouteTraces={openRouteInTraces}
                 />
               )}
 
@@ -541,11 +850,27 @@ function ConsoleAppInner() {
 
               {section === 'routes' && (
                 <RoutesPage
+                  org={currentOrg}
                   cluster={currentCluster}
                   headerCtx={headerCtx}
                   resources={resources}
                   validation={validation}
+                  revisions={revisions}
+                  revisionsReady={workspaceMatchesCluster}
                   onChanged={refreshAll}
+                />
+              )}
+
+              {section === 'traces' && (
+                <TracesPage
+                  cluster={currentCluster}
+                  headerCtx={headerCtx}
+                  initialTraceId={traceDeepLink?.traceId}
+                  initialClusterId={traceDeepLink?.clusterId}
+                  initialRouteId={traceDeepLink?.routeId}
+                  deepLinkNonce={traceDeepLink?.nonce}
+                  onConsumeDeepLink={consumeTraceDeepLink}
+                  onJumpToSecurityAudit={openSecurityAuditForTrace}
                 />
               )}
 
@@ -577,6 +902,11 @@ function ConsoleAppInner() {
                   cluster={currentCluster}
                   me={me}
                   headerCtx={headerCtx}
+                  initialTab={securityDeepLink?.tab}
+                  initialTraceId={securityDeepLink?.traceId}
+                  deepLinkNonce={securityDeepLink?.nonce}
+                  onConsumeDeepLink={consumeSecurityDeepLink}
+                  onInspectTrace={openTraceInExplorer}
                 />
               )}
             </div>
@@ -584,9 +914,9 @@ function ConsoleAppInner() {
 
           {/* Quiet Floating Draft Publish Pill Bar (Zero friction across every page!) */}
           {currentCluster && hasPendingChanges && (
-            <div className="sticky bottom-4 z-30 flex justify-center px-4 pointer-events-none">
+            <div className="sticky bottom-4 z-30 flex justify-center px-3 sm:px-4 pointer-events-none">
               <div
-                className="pointer-events-auto flex items-center gap-3 px-4 py-2 rounded-full shadow-xl text-[13px]"
+                className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 px-4 py-2 rounded-2xl sm:rounded-full max-w-full shadow-xl text-[13px]"
                 style={{
                   background: 'var(--ink)',
                   color: 'var(--sheet)',
@@ -657,11 +987,27 @@ function ConsoleAppInner() {
       {currentCluster && (
         <Modal
           open={publishOpen}
-          onClose={() => setPublishOpen(false)}
+          onClose={() => {
+            setPublishError(null);
+            setPublishOpen(false);
+          }}
           title={`Publish Release v${(revisions[0]?.revision || 0) + 1}`}
           subtitle={`Compiles, verifies with shunt verify, and signs an immutable Ed25519 release for ${currentCluster.slug}.`}
         >
-          <form onSubmit={handlePublish} className="space-y-4">
+          <form noValidate onSubmit={handlePublish} className="space-y-4">
+            {publishError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg text-[12.5px]"
+                style={{
+                  background: 'var(--danger-soft)',
+                  border: '1px solid var(--danger-border)',
+                  color: 'var(--danger)',
+                }}
+              >
+                {publishError}
+              </div>
+            )}
             <div>
               <label className="block text-[12.5px] font-medium mb-1">Rollout Ring Selector</label>
               <input
@@ -688,11 +1034,48 @@ function ConsoleAppInner() {
                 placeholder="e.g. Add OpenAI & Anthropic providers with smart fallback"
               />
             </div>
+            {validation && validation.warnings > 0 && (
+              <div
+                className="p-3 rounded-lg space-y-1.5 text-[12.5px]"
+                style={{
+                  background: 'var(--warn-soft)',
+                  border: '1px solid var(--warn-border)',
+                  color: 'var(--warn)',
+                }}
+              >
+                <div className="font-semibold">
+                  {validation.warnings} verifier warning{validation.warnings === 1 ? '' : 's'} in draft
+                </div>
+                <div className="space-y-1 max-h-28 overflow-y-auto">
+                  {validation.diagnostics
+                    .filter((d) => d.severity === 'warning')
+                    .map((d, idx) => (
+                      <div key={idx} className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                        <span className="mono font-medium">{d.rule}</span>: {d.message}
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+            <label className="flex items-center gap-2 text-[12.5px] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={pubStrict}
+                onChange={(e) => setPubStrict(e.target.checked)}
+              />
+              <span style={{ color: 'var(--ink-secondary)' }}>
+                Require zero warnings (strict)
+              </span>
+            </label>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" className="btn" onClick={() => setPublishOpen(false)}>
                 Cancel
               </button>
-              <button type="submit" className="btn btn-brand" disabled={publishing || !validation?.valid}>
+              <button
+                type="submit"
+                className="btn btn-brand"
+                disabled={publishing || !validation?.valid || (pubStrict && (validation?.warnings ?? 0) > 0)}
+              >
                 <Rocket size={14} />
                 <span>{publishing ? 'Publishing…' : 'Publish & Roll Out'}</span>
               </button>
@@ -704,12 +1087,28 @@ function ConsoleAppInner() {
       {/* New Cluster Modal */}
       <Modal
         open={newClusterOpen}
-        onClose={() => setNewClusterOpen(false)}
+        onClose={() => {
+          setNewClusterError(null);
+          setNewClusterOpen(false);
+        }}
         title="New Cluster"
         subtitle="Each cluster manages its own AI providers, MCP servers, HTTP routes, signed releases, and fleet nodes."
       >
-        <form onSubmit={handleCreateCluster} className="space-y-3.5">
-          <div className="grid grid-cols-2 gap-3">
+        <form noValidate onSubmit={handleCreateCluster} className="space-y-3.5">
+          {newClusterError && (
+            <div
+              role="alert"
+              className="px-3 py-2 rounded-lg text-[12.5px]"
+              style={{
+                background: 'var(--danger-soft)',
+                border: '1px solid var(--danger-border)',
+                color: 'var(--danger)',
+              }}
+            >
+              {newClusterError}
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-[12.5px] font-medium mb-1">Cluster Name</label>
               <input
@@ -743,11 +1142,19 @@ function ConsoleAppInner() {
             </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" className="btn" onClick={() => setNewClusterOpen(false)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setNewClusterError(null);
+                setNewClusterOpen(false);
+              }}
+              disabled={creatingCluster}
+            >
               Cancel
             </button>
-            <button type="submit" className="btn btn-primary">
-              Create Cluster
+            <button type="submit" className="btn btn-primary" disabled={creatingCluster}>
+              {creatingCluster ? 'Creating…' : 'Create Cluster'}
             </button>
           </div>
         </form>

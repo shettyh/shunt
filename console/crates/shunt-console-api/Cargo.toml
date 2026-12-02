@@ -11,6 +11,7 @@ description = "Axum REST/OpenAPI 3.1 API, Control-Plane Channels 1 & 2 SSE serve
 shunt-config.workspace = true
 shunt-console-core.workspace = true
 shunt-engine.workspace = true
+shunt-mcp.workspace = true
 shunt-plugin-sdk.workspace = true
 
 axum.workspace = true

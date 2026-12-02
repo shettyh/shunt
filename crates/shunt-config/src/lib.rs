@@ -10,6 +10,8 @@ pub mod ir;
 pub mod k8s;
 pub mod provider;
 pub mod reloader;
+pub mod schema_registry;
+pub mod simulate;
 #[cfg(feature = "admin-ui")]
 pub mod ui;
 pub mod verify;
@@ -48,6 +50,11 @@ pub use k8s::{
 };
 pub use provider::{ConfigProvider, FileConfigProvider, InlineConfigProvider, LoadedConfig};
 pub use reloader::{ConfigWatcherHandle, ReloadController, start_file_watcher};
+pub use schema_registry::{PluginDescriptor, PluginPack, PluginSchemaRegistry};
+pub use simulate::{
+    SimulateInput, SimulateOutput, SimulateShadowWarning, SimulatedPluginStep, simulate_request,
+    simulate_request_with_registry,
+};
 pub use verify::{
     RoutePolicy, Severity, VerifyDiagnostic, VerifyPolicy, VerifyReport, load_policy_file,
     route_subsumes, verify_bundle,

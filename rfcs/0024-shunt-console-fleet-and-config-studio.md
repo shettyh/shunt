@@ -1,6 +1,6 @@
 # RFC 0024: `shunt-console` — Fleet Operations & Visual Config Studio
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Crates / Directories:** `shunt-config`, `console/crates/shunt-console-core`, `console/crates/shunt-console-api`, `console/web`
 - **Depends On:** [RFC 0023](./0023-shunt-console-architecture-and-control-plane.md)
 
@@ -162,7 +162,7 @@ Because `shunt-console` links `shunt-config` and `shunt-engine`'s matcher direct
 
 ### 4.5 REST API Endpoints (Summary)
 
-- `GET /api/v1/clusters`, `PUT /api/v1/clusters/{cluster}`
+- `GET|POST /api/v1/orgs/{org}/clusters`, `GET|PUT /api/v1/clusters/{cluster}`
 - `GET /api/v1/clusters/{cluster}/nodes`, `DELETE /api/v1/clusters/{cluster}/nodes/{node_id}`, `PATCH /api/v1/clusters/{cluster}/nodes/{node_id}/labels`
 - `GET|PUT|DELETE /api/v1/clusters/{cluster}/{listeners|upstreams|route-groups|routes|global-plugins}/{slug}`
 - `PUT /api/v1/clusters/{cluster}/routes:reorder` (atomic precedence reorder)

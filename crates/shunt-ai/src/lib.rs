@@ -62,10 +62,11 @@ pub use aws_eventstream::{
 };
 pub use aws_sigv4::{AwsSigV4Credentials, SigV4Output, sign_canonical, sign_upstream_request};
 pub use budget::{
-    AiBudgetFactory, AiBudgetPlugin, AiBudgetState, BudgetHoldGuard, SpendLedgerTable,
+    AiBudgetConfig, AiBudgetFactory, AiBudgetPlugin, AiBudgetState, BudgetHoldGuard, BudgetMode,
+    BudgetScope, SpendLedgerTable, SyncedBudgetPayload, TeamBudgetConfig,
 };
 pub use cache::{
-    AiCacheFactory, AiCachePending, AiCachePlugin, AiCacheStatus, AiCacheTable,
+    AiCacheFactory, AiCachePending, AiCachePlugin, AiCacheStatus, AiCacheTable, AiCachedUsage,
     AiSingleflightTable, AiTranslatedResponseBody, CacheScope, CachedAiResponse,
     SemanticCacheBackend, SemanticCacheConfig, SemanticCacheHit, SemanticCacheMode,
     SemanticCacheSnapshot, SemanticCacheTable, SemanticLookupQuery, SemanticLookupResult,
@@ -99,15 +100,18 @@ pub use generation::{
     AiGenerationRecord, AiGenerationStore, AiRecordedCost, GenerationStoreSnapshot,
 };
 pub use guardrails::{
-    AiGuardrailsFactory, AiGuardrailsPlugin, BuiltinDetector, ExternalGuardrailKind,
-    ExternalGuardrailVerdict, GuardrailAction, GuardrailDirection, GuardrailFinding,
-    GuardrailStage, GuardrailStatsSnapshot, GuardrailStatsTable, GuardrailSummary, LocalRedactor,
-    RedactionMode, StreamViolationMode, TextSpanMatch, apply_char_span_redactions,
-    apply_span_redactions, extract_request_text, extract_response_text, extract_sse_delta_text,
-    format_redaction, is_valid_ipv4, is_valid_luhn, is_valid_ssn, parse_bedrock_guardrail_response,
-    parse_lakera_guardrail_response, parse_llama_guard_response, parse_opa_guardrail_response,
-    parse_presidio_analyze_response, parse_webhook_guardrail_response, scan_builtin_detector,
-    visit_request_text_fields, visit_response_text_fields,
+    AiGuardrailsConfig, AiGuardrailsFactory, AiGuardrailsPlugin, BuiltinDetector,
+    ExternalGuardrailConfig, ExternalGuardrailKind, ExternalGuardrailVerdict, GuardrailAction,
+    GuardrailDirection, GuardrailDryRunInput, GuardrailDryRunResult, GuardrailFinding,
+    GuardrailStage, GuardrailStatsSnapshot, GuardrailStatsTable, GuardrailSummary,
+    KeywordRuleConfig, LocalRedactor, PolicyFilterConfig, RedactionMode, RegexRuleConfig,
+    StreamViolationMode, TextSpanMatch, apply_char_span_redactions, apply_span_redactions,
+    evaluate_guardrails_dry_run, extract_request_text, extract_response_text,
+    extract_sse_delta_text, format_redaction, is_valid_ipv4, is_valid_luhn, is_valid_ssn,
+    parse_bedrock_guardrail_response, parse_lakera_guardrail_response, parse_llama_guard_response,
+    parse_opa_guardrail_response, parse_presidio_analyze_response,
+    parse_webhook_guardrail_response, scan_builtin_detector, visit_request_text_fields,
+    visit_response_text_fields,
 };
 pub use ingress::anthropic::{
     OpenAiToAnthropicSseTranslator, anthropic_to_openai_request,
@@ -145,8 +149,8 @@ pub use presets::{
     default_auth_shape_for_dialect,
 };
 pub use pricing::{
-    ModelPricing, NANO_USD_PER_USD, PricingCatalog, nano_usd_to_usd, parse_external_pricing_json,
-    usd_to_nano_usd,
+    ModelPricing, NANO_USD_PER_USD, PricingCatalog, SyncedPricingCatalog, nano_usd_to_usd,
+    parse_external_pricing_json, usd_to_nano_usd,
 };
 pub use provider_adapter::{
     AiProviderAdapterFactory, AiProviderAdapterPlugin, ProviderAuthConfig, ProviderInstanceConfig,

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,21 +13,31 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use utoipa::ToSchema;
 
-use crate::compiler::{ConsoleCompiler, resolve_target_revision};
+use crate::compiler::{
+    ConsoleCompiler, build_validation_registry, prepare_config_for_simulation,
+    resolve_target_revision, toml_may_need_ai_sync_defaults, toml_may_need_mcp_sync_defaults,
+    toml_may_need_telemetry_defaults,
+};
 use crate::crypto::{
     compute_etag, generate_secret_token, hash_password, new_id, sha256_hex, sha256_prefixed,
     validate_slug, verify_password,
 };
-use crate::error::ConsoleError;
+use crate::diff::{
+    compute_structured_diff, redact_inline_secrets_preserving_refs, unified_toml_diff,
+};
+use crate::error::{ConsoleError, DiagnosticItem};
 use crate::models::{
     AdminAuditEntry, ApiTokenMeta, AuditActor, AuditChainVerification, BootstrapTokenMeta, Cluster,
     ClusterBusEvent, ControlEvent, ControlStateItem, CreatedApiToken, CreatedBootstrapToken,
-    NamespaceStateSummary, NodeRecord, NodeStatus, OidcProviderRecord, Organization,
-    PublicOidcProvider, SecretDeliveryMode, SecretMeta, SecretScopeType, SystemStatus, Team,
-    TopologyResource, TopologyResourceKind, TopologyRevision, UserSummary, ValidateDraftResult,
+    ExtractedSecretRef, ImportTomlInput, ImportTomlResult, NamespaceStateSummary, NodeRecord,
+    NodeStatus, OidcProviderRecord, Organization, PublicOidcProvider, RevisionDiffResult,
+    SecretDeliveryMode, SecretMeta, SecretScopeType, SimulateClusterInput, SimulateOutputDto,
+    SystemStatus, Team, TopologyResource, TopologyResourceKind, TopologyRevision, UpsertTeamInput,
+    UserSummary, ValidateDraftResult,
 };
 use crate::rbac::{Role, RoleBinding};
 use crate::vault::{BundleSigner, EncryptedEnvelope, SecretsVault};
+use crate::x509::{parse_pem_x509_metadata, refresh_x509_metadata};
 
 const GENESIS_AUDIT_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const PG_NOTIFY_CHANNEL: &str = "shunt_control_events";
@@ -49,7 +59,7 @@ impl DbKind {
 }
 
 #[derive(Clone)]
-enum DbPool {
+pub(crate) enum DbPool {
     Sqlite(SqlitePool),
     Postgres(PgPool),
 }
@@ -57,11 +67,47 @@ enum DbPool {
 macro_rules! on_db {
     ($pool:expr, |$p:ident| $body:expr) => {
         match $pool {
-            DbPool::Sqlite($p) => $body,
-            DbPool::Postgres($p) => $body,
+            $crate::db::DbPool::Sqlite($p) => $body,
+            $crate::db::DbPool::Postgres($p) => $body,
         }
     };
 }
+pub(crate) use on_db;
+
+pub(crate) enum WriteTx<'a> {
+    Sqlite {
+        tx: sqlx::Transaction<'a, sqlx::Sqlite>,
+        _guard: tokio::sync::MutexGuard<'a, ()>,
+    },
+    Postgres {
+        tx: sqlx::Transaction<'a, sqlx::Postgres>,
+    },
+}
+
+impl<'a> WriteTx<'a> {
+    pub(crate) async fn commit(self) -> Result<(), ConsoleError> {
+        match self {
+            Self::Sqlite { tx, _guard } => {
+                tx.commit().await?;
+                drop(_guard);
+            }
+            Self::Postgres { tx } => {
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! on_tx {
+    ($wtx:expr, |$tx:ident| $body:expr) => {
+        match $wtx {
+            $crate::db::WriteTx::Sqlite { tx: $tx, .. } => $body,
+            $crate::db::WriteTx::Postgres { tx: $tx } => $body,
+        }
+    };
+}
+pub(crate) use on_tx;
 
 /// Configuration for initializing [`ConsoleStore`].
 #[derive(Debug, Clone)]
@@ -135,6 +181,16 @@ pub struct CreateClusterInput {
     pub import_toml: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateClusterInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateBootstrapTokenInput {
     pub name: String,
@@ -192,6 +248,8 @@ pub struct CreateUserInput {
     pub role: Role,
     #[serde(default)]
     pub cluster_id: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -230,11 +288,15 @@ fn default_group_claim() -> String {
 
 /// Primary control-plane persistence & event-fanout engine supporting SQLite and PostgreSQL.
 pub struct ConsoleStore {
-    pool: DbPool,
+    pub(crate) pool: DbPool,
+    pub(crate) database_url: String,
+    pub(crate) is_memory_sqlite: bool,
     db_kind: DbKind,
     vault: Arc<SecretsVault>,
     signer: Arc<BundleSigner>,
     bus: broadcast::Sender<ClusterBusEvent>,
+    pub(crate) sqlite_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) active_hold_waiters: std::sync::Mutex<HashMap<String, usize>>,
     _pg_listener_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -244,8 +306,11 @@ impl ConsoleStore {
     /// the PostgreSQL `LISTEN/NOTIFY` bridge when running on Postgres.
     pub async fn connect(cfg: ConsoleStoreConfig) -> Result<Self, ConsoleError> {
         let url = cfg.database_url.trim();
+        let mut is_memory_sqlite = false;
+        let normalized_url: String;
         let (pool, db_kind) = if url.starts_with("postgres://") || url.starts_with("postgresql://")
         {
+            normalized_url = url.to_owned();
             let pg = PgPoolOptions::new()
                 .max_connections(16)
                 .acquire_timeout(Duration::from_secs(10))
@@ -262,19 +327,18 @@ impl ConsoleStore {
             } else {
                 format!("sqlite://{url}")
             };
+            normalized_url = sqlite_url.clone();
+            is_memory_sqlite = sqlite_url.contains(":memory:");
             let opts = SqliteConnectOptions::from_str(&sqlite_url)?
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
                 .foreign_keys(true)
-                .busy_timeout(Duration::from_secs(5));
-            let max_conns = if sqlite_url.contains(":memory:") {
-                1
-            } else {
-                8
-            };
+                .busy_timeout(Duration::from_secs(15));
+            let max_conns = if is_memory_sqlite { 1 } else { 8 };
             let sq = SqlitePoolOptions::new()
                 .max_connections(max_conns)
+                .acquire_timeout(Duration::from_secs(10))
                 .connect_with(opts)
                 .await?;
             sqlx::migrate!("./migrations/sqlite")
@@ -341,12 +405,30 @@ impl ConsoleStore {
 
         Ok(Self {
             pool,
+            database_url: normalized_url,
+            is_memory_sqlite,
             db_kind,
             vault,
             signer,
             bus,
+            sqlite_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_hold_waiters: std::sync::Mutex::new(HashMap::new()),
             _pg_listener_task: pg_listener_task,
         })
+    }
+
+    pub(crate) async fn begin_write_tx(&self) -> Result<WriteTx<'_>, ConsoleError> {
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let guard = self.sqlite_write_lock.lock().await;
+                let tx = p.begin_with("BEGIN IMMEDIATE").await?;
+                Ok(WriteTx::Sqlite { tx, _guard: guard })
+            }
+            DbPool::Postgres(p) => {
+                let tx = p.begin().await?;
+                Ok(WriteTx::Postgres { tx })
+            }
+        }
     }
 
     pub fn db_kind(&self) -> DbKind {
@@ -365,7 +447,7 @@ impl ConsoleStore {
         self.bus.subscribe()
     }
 
-    async fn emit_event(&self, event: ClusterBusEvent) {
+    pub(crate) async fn emit_event(&self, event: ClusterBusEvent) {
         let _ = self.bus.send(event.clone());
         if let DbPool::Postgres(ref pg) = self.pool
             && let Ok(payload) = serde_json::to_string(&event)
@@ -731,6 +813,7 @@ impl ConsoleStore {
                     user_id: tok_id,
                     org_id: Some(org_id),
                     cluster_id,
+                    team_id: None,
                     role,
                     created_at,
                 }],
@@ -795,11 +878,12 @@ impl ConsoleStore {
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
             String,
             String,
         )> = on_db!(&self.pool, |p| {
             let rows = sqlx::query(
-                "SELECT id, user_id, org_id, cluster_id, role, created_at
+                "SELECT id, user_id, org_id, cluster_id, team_id, role, created_at
                      FROM role_bindings WHERE user_id = $1 ORDER BY created_at ASC",
             )
             .bind(user_id)
@@ -812,6 +896,7 @@ impl ConsoleStore {
                         r.get("user_id"),
                         r.get("org_id"),
                         r.get("cluster_id"),
+                        r.get("team_id"),
                         r.get("role"),
                         r.get("created_at"),
                     )
@@ -819,12 +904,13 @@ impl ConsoleStore {
                 .collect()
         });
         let mut out = Vec::with_capacity(raw.len());
-        for (id, uid, org_id, cluster_id, role_s, created_at) in raw {
+        for (id, uid, org_id, cluster_id, team_id, role_s, created_at) in raw {
             out.push(RoleBinding {
                 id,
                 user_id: uid,
                 org_id,
                 cluster_id,
+                team_id,
                 role: Role::parse(&role_s)?,
                 created_at,
             });
@@ -866,6 +952,31 @@ impl ConsoleStore {
         Ok(out)
     }
 
+    async fn resolve_optional_team_id(
+        &self,
+        org_id: &str,
+        team_ref: Option<&str>,
+    ) -> Result<Option<String>, ConsoleError> {
+        let Some(raw) = team_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let found: Option<String> = on_db!(&self.pool, |p| {
+            sqlx::query_scalar(
+                "SELECT id FROM teams WHERE org_id = $1 AND (id = $2 OR slug = $2) LIMIT 1",
+            )
+            .bind(org_id)
+            .bind(raw)
+            .fetch_optional(p)
+            .await?
+        });
+        match found {
+            Some(id) => Ok(Some(id)),
+            None => Err(ConsoleError::NotFound(format!(
+                "team `{raw}` not found in organization"
+            ))),
+        }
+    }
+
     pub async fn create_user_in_org(
         &self,
         org_id: &str,
@@ -876,6 +987,9 @@ impl ConsoleStore {
         if !email.contains('@') {
             return Err(ConsoleError::BadRequest("invalid email address".to_owned()));
         }
+        let resolved_team_id = self
+            .resolve_optional_team_id(org_id, input.team_id.as_deref())
+            .await?;
         let pw_hash = hash_password(&input.password)?;
         let now = now_rfc3339();
         let user_id = new_id("usr");
@@ -900,13 +1014,14 @@ impl ConsoleStore {
             .await?;
 
             sqlx::query(
-                "INSERT INTO role_bindings (id, user_id, org_id, cluster_id, role, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO role_bindings (id, user_id, org_id, cluster_id, team_id, role, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(&rb_id)
             .bind(&user_id)
             .bind(&bound_org)
             .bind(&input.cluster_id)
+            .bind(&resolved_team_id)
             .bind(input.role.as_str())
             .bind(&now)
             .execute(p)
@@ -920,7 +1035,7 @@ impl ConsoleStore {
             "user.create",
             "user",
             &email,
-            Some(serde_json::json!({ "role": input.role.as_str() })),
+            Some(serde_json::json!({ "role": input.role.as_str(), "team_id": resolved_team_id })),
         )
         .await?;
 
@@ -938,6 +1053,7 @@ impl ConsoleStore {
                 user_id,
                 org_id: bound_org,
                 cluster_id: input.cluster_id,
+                team_id: resolved_team_id,
                 role: input.role,
                 created_at: now,
             },
@@ -950,8 +1066,12 @@ impl ConsoleStore {
         user_id: &str,
         role: Role,
         cluster_id: Option<String>,
+        team_id: Option<String>,
         actor: &AuditActor,
     ) -> Result<RoleBinding, ConsoleError> {
+        let resolved_team_id = self
+            .resolve_optional_team_id(org_id, team_id.as_deref())
+            .await?;
         let id = new_id("rb");
         let now = now_rfc3339();
         let bound_org = if role == Role::SuperAdmin {
@@ -961,13 +1081,14 @@ impl ConsoleStore {
         };
         on_db!(&self.pool, |p| {
             sqlx::query(
-                "INSERT INTO role_bindings (id, user_id, org_id, cluster_id, role, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO role_bindings (id, user_id, org_id, cluster_id, team_id, role, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(&id)
             .bind(user_id)
             .bind(&bound_org)
             .bind(&cluster_id)
+            .bind(&resolved_team_id)
             .bind(role.as_str())
             .bind(&now)
             .execute(p)
@@ -980,7 +1101,7 @@ impl ConsoleStore {
             "rbac.binding.create",
             "role_binding",
             &id,
-            Some(serde_json::json!({ "user_id": user_id, "role": role.as_str() })),
+            Some(serde_json::json!({ "user_id": user_id, "role": role.as_str(), "team_id": resolved_team_id })),
         )
         .await?;
         Ok(RoleBinding {
@@ -988,6 +1109,7 @@ impl ConsoleStore {
             user_id: user_id.to_owned(),
             org_id: bound_org,
             cluster_id,
+            team_id: resolved_team_id,
             role,
             created_at: now,
         })
@@ -1565,38 +1687,127 @@ impl ConsoleStore {
     pub async fn list_teams(&self, org_id: &str) -> Result<Vec<Team>, ConsoleError> {
         let items = on_db!(&self.pool, |p| {
             let rows = sqlx::query(
-                "SELECT id, org_id, slug, name, etag, created_at, updated_at
+                "SELECT id, org_id, slug, name, budget_usd, soft_limit_usd, budget_window,
+                        max_key_budget_usd, allowed_models_json, allowed_providers_json,
+                        etag, created_at, updated_at
                  FROM teams WHERE org_id = $1 ORDER BY slug ASC",
             )
             .bind(org_id)
             .fetch_all(p)
             .await?;
-            rows.into_iter()
-                .map(|r| Team {
-                    id: r.get("id"),
-                    org_id: r.get("org_id"),
-                    slug: r.get("slug"),
-                    name: r.get("name"),
-                    etag: r.get("etag"),
-                    created_at: r.get("created_at"),
-                    updated_at: r.get("updated_at"),
-                })
-                .collect()
+            rows.into_iter().map(row_to_team).collect()
         });
         Ok(items)
+    }
+
+    pub async fn get_team_by_slug(&self, org_id: &str, slug: &str) -> Result<Team, ConsoleError> {
+        let item = on_db!(&self.pool, |p| {
+            sqlx::query(
+                "SELECT id, org_id, slug, name, budget_usd, soft_limit_usd, budget_window,
+                        max_key_budget_usd, allowed_models_json, allowed_providers_json,
+                        etag, created_at, updated_at
+                 FROM teams WHERE org_id = $1 AND slug = $2",
+            )
+            .bind(org_id)
+            .bind(slug)
+            .fetch_optional(p)
+            .await?
+            .map(row_to_team)
+        });
+        item.ok_or_else(|| ConsoleError::NotFound(format!("team `{slug}` not found")))
+    }
+
+    pub async fn get_team_by_id(&self, id: &str) -> Result<Team, ConsoleError> {
+        let item = on_db!(&self.pool, |p| {
+            sqlx::query(
+                "SELECT id, org_id, slug, name, budget_usd, soft_limit_usd, budget_window,
+                        max_key_budget_usd, allowed_models_json, allowed_providers_json,
+                        etag, created_at, updated_at
+                 FROM teams WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(p)
+            .await?
+            .map(row_to_team)
+        });
+        item.ok_or_else(|| ConsoleError::NotFound(format!("team `{id}` not found")))
     }
 
     pub async fn upsert_team(
         &self,
         org_id: &str,
         slug: &str,
-        name: &str,
+        input: UpsertTeamInput,
         if_match: Option<&str>,
         actor: &AuditActor,
     ) -> Result<Team, ConsoleError> {
         validate_slug(slug, "team")?;
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(ConsoleError::BadRequest(
+                "team `name` cannot be empty".to_owned(),
+            ));
+        }
+        if let Some(b) = input.budget_usd
+            && (!b.is_finite() || b < 0.0)
+        {
+            return Err(ConsoleError::BadRequest(
+                "team `budget_usd` must be non-negative and finite".to_owned(),
+            ));
+        }
+        if let Some(s) = input.soft_limit_usd
+            && (!s.is_finite() || s < 0.0)
+        {
+            return Err(ConsoleError::BadRequest(
+                "team `soft_limit_usd` must be non-negative and finite".to_owned(),
+            ));
+        }
+        if let Some(m) = input.max_key_budget_usd
+            && (!m.is_finite() || m < 0.0)
+        {
+            return Err(ConsoleError::BadRequest(
+                "team `max_key_budget_usd` must be non-negative and finite".to_owned(),
+            ));
+        }
+        let budget_window = match input.budget_window.as_deref().map(str::trim) {
+            None | Some("") => "monthly".to_owned(),
+            Some("hourly") => "hourly".to_owned(),
+            Some("daily") => "daily".to_owned(),
+            Some("monthly") => "monthly".to_owned(),
+            Some(other) => {
+                return Err(ConsoleError::BadRequest(format!(
+                    "unsupported team `budget_window` `{other}`; expected hourly, daily, or monthly"
+                )));
+            }
+        };
+        let allowed_models: Vec<String> = input
+            .allowed_models
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let allowed_providers: Vec<String> = input
+            .allowed_providers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let models_json = serde_json::to_string(&allowed_models)
+            .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+        let providers_json = serde_json::to_string(&allowed_providers)
+            .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+
         let now = now_rfc3339();
-        let etag = compute_etag(format!("{org_id}:{slug}:{name}:{now}").as_bytes());
+        let etag = compute_etag(
+            format!(
+                "{org_id}:{slug}:{name}:{:?}:{:?}:{budget_window}:{:?}:{models_json}:{providers_json}:{now}",
+                input.budget_usd, input.soft_limit_usd, input.max_key_budget_usd
+            )
+            .as_bytes(),
+        );
         let existing: Option<(String, String, String)> = on_db!(&self.pool, |p| {
             sqlx::query("SELECT id, etag, created_at FROM teams WHERE org_id = $1 AND slug = $2")
                 .bind(org_id)
@@ -1608,26 +1819,46 @@ impl ConsoleStore {
         let (id, created_at) = if let Some((id, cur_etag, created_at)) = existing {
             check_if_match(if_match, &cur_etag)?;
             on_db!(&self.pool, |p| {
-                sqlx::query("UPDATE teams SET name = $1, etag = $2, updated_at = $3 WHERE id = $4")
-                    .bind(name.trim())
-                    .bind(&etag)
-                    .bind(&now)
-                    .bind(&id)
-                    .execute(p)
-                    .await?;
+                sqlx::query(
+                    "UPDATE teams
+                     SET name = $1, budget_usd = $2, soft_limit_usd = $3, budget_window = $4,
+                         max_key_budget_usd = $5, allowed_models_json = $6, allowed_providers_json = $7,
+                         etag = $8, updated_at = $9
+                     WHERE id = $10",
+                )
+                .bind(name)
+                .bind(input.budget_usd)
+                .bind(input.soft_limit_usd)
+                .bind(&budget_window)
+                .bind(input.max_key_budget_usd)
+                .bind(&models_json)
+                .bind(&providers_json)
+                .bind(&etag)
+                .bind(&now)
+                .bind(&id)
+                .execute(p)
+                .await?;
             });
             (id, created_at)
         } else {
             let id = new_id("team");
             on_db!(&self.pool, |p| {
                 sqlx::query(
-                    "INSERT INTO teams (id, org_id, slug, name, etag, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $6)",
+                    "INSERT INTO teams
+                     (id, org_id, slug, name, budget_usd, soft_limit_usd, budget_window,
+                      max_key_budget_usd, allowed_models_json, allowed_providers_json, etag, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)",
                 )
                 .bind(&id)
                 .bind(org_id)
                 .bind(slug)
-                .bind(name.trim())
+                .bind(name)
+                .bind(input.budget_usd)
+                .bind(input.soft_limit_usd)
+                .bind(&budget_window)
+                .bind(input.max_key_budget_usd)
+                .bind(&models_json)
+                .bind(&providers_json)
                 .bind(&etag)
                 .bind(&now)
                 .execute(p)
@@ -1642,18 +1873,50 @@ impl ConsoleStore {
             "team.upsert",
             "team",
             slug,
-            Some(serde_json::json!({ "name": name })),
+            Some(serde_json::json!({
+                "name": name,
+                "budget_usd": input.budget_usd,
+                "max_key_budget_usd": input.max_key_budget_usd,
+                "allowed_models": allowed_models,
+                "allowed_providers": allowed_providers
+            })),
         )
         .await?;
         Ok(Team {
             id,
             org_id: org_id.to_owned(),
             slug: slug.to_owned(),
-            name: name.trim().to_owned(),
+            name: name.to_owned(),
+            budget_usd: input.budget_usd,
+            soft_limit_usd: input.soft_limit_usd,
+            budget_window,
+            max_key_budget_usd: input.max_key_budget_usd,
+            allowed_models,
+            allowed_providers,
             etag,
             created_at,
             updated_at: now,
         })
+    }
+
+    pub async fn delete_team(
+        &self,
+        org_id: &str,
+        slug: &str,
+        if_match: Option<&str>,
+        actor: &AuditActor,
+    ) -> Result<(), ConsoleError> {
+        let team = self.get_team_by_slug(org_id, slug).await?;
+        check_if_match(if_match, &team.etag)?;
+        on_db!(&self.pool, |p| {
+            sqlx::query("DELETE FROM teams WHERE id = $1")
+                .bind(&team.id)
+                .execute(p)
+                .await?;
+        });
+        self.append_audit(actor, Some(org_id), None, "team.delete", "team", slug, None)
+            .await?;
+        Ok(())
     }
 
     pub async fn list_clusters(&self, org_id: Option<&str>) -> Result<Vec<Cluster>, ConsoleError> {
@@ -1767,6 +2030,83 @@ impl ConsoleStore {
             created_at: now.clone(),
             updated_at: now,
         })
+    }
+
+    pub async fn update_cluster(
+        &self,
+        cluster_id: &str,
+        input: UpdateClusterInput,
+        if_match: Option<&str>,
+        actor: &AuditActor,
+    ) -> Result<Cluster, ConsoleError> {
+        let cluster = self.get_cluster_by_id(cluster_id).await?;
+        check_if_match(if_match, &cluster.etag)?;
+
+        let name = match input.name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ConsoleError::BadRequest(
+                        "cluster `name` cannot be empty".to_owned(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => cluster.name.clone(),
+        };
+        let description = input
+            .description
+            .map(|d| d.trim().to_owned())
+            .unwrap_or_else(|| cluster.description.clone());
+        let environment = match input.environment {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ConsoleError::BadRequest(
+                        "cluster `environment` cannot be empty".to_owned(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => cluster.environment.clone(),
+        };
+
+        let now = now_rfc3339();
+        let new_etag = compute_etag(
+            format!("{}:{name}:{description}:{environment}:{now}", cluster.id).as_bytes(),
+        );
+
+        on_db!(&self.pool, |p| {
+            sqlx::query(
+                "UPDATE clusters SET name = $1, description = $2, environment = $3, etag = $4, updated_at = $5
+                 WHERE id = $6",
+            )
+            .bind(&name)
+            .bind(&description)
+            .bind(&environment)
+            .bind(&new_etag)
+            .bind(&now)
+            .bind(cluster_id)
+            .execute(p)
+            .await?;
+        });
+
+        self.append_audit(
+            actor,
+            Some(&cluster.org_id),
+            Some(cluster_id),
+            "cluster.update",
+            "cluster",
+            &cluster.slug,
+            Some(serde_json::json!({
+                "name": name,
+                "description": description,
+                "environment": environment
+            })),
+        )
+        .await?;
+
+        self.get_cluster_by_id(cluster_id).await
     }
 
     // =========================================================================
@@ -2092,9 +2432,29 @@ impl ConsoleStore {
         synced_seqs: &BTreeMap<String, u64>,
         runtime_status: &Value,
     ) -> Result<(), ConsoleError> {
+        let existing_labels_json: Option<String> = on_db!(&self.pool, |p| {
+            sqlx::query_scalar("SELECT labels_json FROM nodes WHERE id = $1")
+                .bind(node_id)
+                .fetch_optional(p)
+                .await?
+        });
+        let Some(existing_labels_json) = existing_labels_json else {
+            return Err(ConsoleError::NotFound(format!(
+                "node `{node_id}` not found"
+            )));
+        };
+
+        // Preserve bootstrap default_labels and console `PATCH .../labels` overrides while
+        // still accepting any new label keys reported by the node.
+        let mut merged_labels: BTreeMap<String, String> =
+            serde_json::from_str(&existing_labels_json).unwrap_or_default();
+        for (k, v) in labels {
+            merged_labels.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+
         let now = now_rfc3339();
-        let labels_json =
-            serde_json::to_string(labels).map_err(|e| ConsoleError::Internal(e.to_string()))?;
+        let labels_json = serde_json::to_string(&merged_labels)
+            .map_err(|e| ConsoleError::Internal(e.to_string()))?;
         let seqs_json = serde_json::to_string(synced_seqs)
             .map_err(|e| ConsoleError::Internal(e.to_string()))?;
         let status_json = serde_json::to_string(runtime_status)
@@ -2179,24 +2539,54 @@ impl ConsoleStore {
                 .collect()
         });
 
-        let mut out = Vec::with_capacity(raw_nodes.len());
+        let mut parsed_nodes = Vec::with_capacity(raw_nodes.len());
+        let mut needed_revs = HashSet::new();
         for r in raw_nodes {
             let labels: BTreeMap<String, String> =
                 serde_json::from_str(&r.labels_json).unwrap_or_default();
+            let target_revision = resolve_target_revision(&cluster.ring_assignments, &labels);
+            if let Some(tr) = target_revision {
+                needed_revs.insert(tr);
+            }
+            parsed_nodes.push((r, labels, target_revision));
+        }
+
+        // Resolve Vault-expanded delivery digests for each target revision so nodes running
+        // `secret:<slug>` topologies match `target_digest` accurately instead of reporting false
+        // `Drifted` after the 30s convergence window.
+        let mut delivery_digests: BTreeMap<u64, String> = BTreeMap::new();
+        for rev_num in needed_revs {
+            match self
+                .get_revision_delivery_digest(cluster_id, &cluster.org_id, rev_num)
+                .await
+            {
+                Ok(d) => {
+                    delivery_digests.insert(rev_num, d);
+                }
+                Err(_) => {
+                    if let Some(fallback) = rev_digests.get(&rev_num) {
+                        delivery_digests.insert(rev_num, fallback.clone());
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(parsed_nodes.len());
+        for (r, labels, target_revision) in parsed_nodes {
             let synced_seqs: BTreeMap<String, u64> =
                 serde_json::from_str(&r.synced_seqs_json).unwrap_or_default();
             let runtime_status: Value = serde_json::from_str(&r.status_json).unwrap_or_default();
             let active_revision = r.active_revision.max(0) as u64;
-            let target_revision = resolve_target_revision(&cluster.ring_assignments, &labels);
 
             let status = derive_node_status(
                 &r.last_heartbeat_at,
                 &cluster.updated_at,
+                &r.created_at,
                 now,
                 active_revision,
                 &r.active_digest,
                 target_revision,
-                target_revision.and_then(|rev| rev_digests.get(&rev).map(String::as_str)),
+                target_revision.and_then(|rev| delivery_digests.get(&rev).map(String::as_str)),
                 r.last_reload_error.as_deref(),
                 &synced_seqs,
                 &head_seqs,
@@ -2332,12 +2722,42 @@ impl ConsoleStore {
         actor: &AuditActor,
     ) -> Result<SecretMeta, ConsoleError> {
         validate_slug(slug, "secret")?;
-        let now = now_rfc3339();
-        let meta_val = input.metadata.unwrap_or_else(|| serde_json::json!({}));
-        let meta_json =
-            serde_json::to_string(&meta_val).map_err(|e| ConsoleError::Internal(e.to_string()))?;
+        let now_dt = Utc::now();
+        let mut wtx = self.begin_write_tx().await?;
+        let saved = Self::upsert_secret_tx(
+            &mut wtx,
+            &self.vault,
+            org_id,
+            slug,
+            input,
+            if_match,
+            actor,
+            now_dt,
+        )
+        .await?;
+        wtx.commit().await?;
+        Ok(saved)
+    }
 
-        let existing: Option<(String, i64, String, String)> = on_db!(&self.pool, |p| {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upsert_secret_tx(
+        wtx: &mut WriteTx<'_>,
+        vault: &SecretsVault,
+        org_id: &str,
+        slug: &str,
+        input: UpsertSecretInput,
+        if_match: Option<&str>,
+        actor: &AuditActor,
+        now_dt: DateTime<Utc>,
+    ) -> Result<SecretMeta, ConsoleError> {
+        validate_slug(slug, "secret")?;
+        let now = now_dt.to_rfc3339();
+        let mut meta_val = input.metadata.unwrap_or_else(|| serde_json::json!({}));
+        if !meta_val.is_object() {
+            meta_val = serde_json::json!({});
+        }
+
+        let existing: Option<(String, i64, String, String)> = on_tx!(wtx, |tx| {
             sqlx::query(
                 "SELECT id, key_version, etag, created_at FROM secrets
                  WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3 AND slug = $4",
@@ -2346,7 +2766,7 @@ impl ConsoleStore {
             .bind(input.scope_type.as_str())
             .bind(&input.scope_id)
             .bind(slug)
-            .fetch_optional(p)
+            .fetch_optional(&mut **tx)
             .await?
             .map(|r| {
                 (
@@ -2379,6 +2799,9 @@ impl ConsoleStore {
                         )
                     })?
                     .to_owned();
+                if let Some(obj) = meta_val.as_object_mut() {
+                    obj.remove("x509");
+                }
                 (Some(var), None, None, None, None)
             }
             SecretDeliveryMode::Vault => {
@@ -2391,8 +2814,17 @@ impl ConsoleStore {
                             "secret `value` is required when delivery_mode is `vault`".to_owned(),
                         )
                     })?;
+                if let Some(obj) = meta_val.as_object_mut() {
+                    if let Some(x509) = parse_pem_x509_metadata(plaintext, now_dt) {
+                        let x509_val = serde_json::to_value(&x509)
+                            .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                        obj.insert("x509".to_owned(), x509_val);
+                    } else {
+                        obj.remove("x509");
+                    }
+                }
                 let aad = format!("{org_id}|{}|{slug}|{key_version}", input.scope_id);
-                let env = self.vault.encrypt(plaintext.as_bytes(), &aad)?;
+                let env = vault.encrypt(plaintext.as_bytes(), &aad)?;
                 (
                     None,
                     Some(env.ciphertext_b64),
@@ -2402,6 +2834,9 @@ impl ConsoleStore {
                 )
             }
         };
+
+        let meta_json =
+            serde_json::to_string(&meta_val).map_err(|e| ConsoleError::Internal(e.to_string()))?;
 
         let etag = compute_etag(
             format!(
@@ -2413,7 +2848,7 @@ impl ConsoleStore {
         );
 
         if key_version > 1 {
-            on_db!(&self.pool, |p| {
+            on_tx!(wtx, |tx| {
                 sqlx::query(
                     "UPDATE secrets
                      SET description = $1, delivery_mode = $2, env_var_name = $3,
@@ -2433,11 +2868,11 @@ impl ConsoleStore {
                 .bind(&etag)
                 .bind(&now)
                 .bind(&id)
-                .execute(p)
+                .execute(&mut **tx)
                 .await?;
             });
         } else {
-            on_db!(&self.pool, |p| {
+            on_tx!(wtx, |tx| {
                 sqlx::query(
                     "INSERT INTO secrets
                      (id, org_id, scope_type, scope_id, slug, description, delivery_mode, env_var_name,
@@ -2460,12 +2895,19 @@ impl ConsoleStore {
                 .bind(&meta_json)
                 .bind(&etag)
                 .bind(&now)
-                .execute(p)
+                .execute(&mut **tx)
                 .await?;
             });
         }
 
-        self.append_audit(
+        let audit_diff = serde_json::json!({
+            "delivery_mode": input.delivery_mode.as_str(),
+            "key_version": key_version,
+            "env_var_name": env_var_name,
+            "value": "[REDACTED]"
+        });
+        Self::append_audit_tx(
+            wtx,
             actor,
             Some(org_id),
             if input.scope_type == SecretScopeType::Cluster {
@@ -2480,12 +2922,7 @@ impl ConsoleStore {
             },
             "secret",
             slug,
-            Some(serde_json::json!({
-                "delivery_mode": input.delivery_mode.as_str(),
-                "key_version": key_version,
-                "env_var_name": env_var_name,
-                "value": "[REDACTED]"
-            })),
+            Some(&audit_diff),
         )
         .await?;
 
@@ -2677,10 +3114,40 @@ impl ConsoleStore {
         validate_slug(slug, "slug")?;
         let cluster = self.get_cluster_by_id(cluster_id).await?;
         let now = now_rfc3339();
+        let mut wtx = self.begin_write_tx().await?;
+        let saved = Self::upsert_topology_resource_tx(
+            &mut wtx,
+            cluster_id,
+            &cluster.org_id,
+            kind,
+            slug,
+            input,
+            if_match,
+            actor,
+            &now,
+        )
+        .await?;
+        wtx.commit().await?;
+        Ok(saved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upsert_topology_resource_tx(
+        wtx: &mut WriteTx<'_>,
+        cluster_id: &str,
+        org_id: &str,
+        kind: TopologyResourceKind,
+        slug: &str,
+        input: UpsertResourceInput,
+        if_match: Option<&str>,
+        actor: &AuditActor,
+        now: &str,
+    ) -> Result<TopologyResource, ConsoleError> {
+        validate_slug(slug, "slug")?;
         let spec_json = serde_json::to_string(&input.spec)
             .map_err(|e| ConsoleError::Internal(e.to_string()))?;
 
-        let existing: Option<(String, i64, i64, String, String)> = on_db!(&self.pool, |p| {
+        let existing: Option<(String, i64, i64, String, String)> = on_tx!(wtx, |tx| {
             sqlx::query(
                 "SELECT id, sort_order, version, etag, created_at FROM topology_resources
                  WHERE cluster_id = $1 AND kind = $2 AND slug = $3",
@@ -2688,7 +3155,7 @@ impl ConsoleStore {
             .bind(cluster_id)
             .bind(kind.as_str())
             .bind(slug)
-            .fetch_optional(p)
+            .fetch_optional(&mut **tx)
             .await?
             .map(|r| {
                 (
@@ -2713,7 +3180,7 @@ impl ConsoleStore {
             let sort_order = input.sort_order.unwrap_or(prev_sort);
             let version = prev_ver + 1;
             let etag = compute_etag(format!("{id}:{version}:{spec_json}").as_bytes());
-            on_db!(&self.pool, |p| {
+            on_tx!(wtx, |tx| {
                 sqlx::query(
                         "UPDATE topology_resources
                          SET sort_order = $1, version = $2, etag = $3, spec_json = $4, draft_state = 'active',
@@ -2725,9 +3192,9 @@ impl ConsoleStore {
                     .bind(&etag)
                     .bind(&spec_json)
                     .bind(&actor.actor_id)
-                    .bind(&now)
+                    .bind(now)
                     .bind(&id)
-                    .execute(p)
+                    .execute(&mut **tx)
                     .await?;
             });
             (id, sort_order, version, etag, created_at)
@@ -2735,7 +3202,7 @@ impl ConsoleStore {
             let id = new_id("res");
             let sort_order = input.sort_order.unwrap_or(0);
             let etag = compute_etag(format!("{id}:1:{spec_json}").as_bytes());
-            on_db!(&self.pool, |p| {
+            on_tx!(wtx, |tx| {
                 sqlx::query(
                         "INSERT INTO topology_resources
                          (id, cluster_id, kind, slug, sort_order, version, etag, spec_json, draft_state, updated_by, created_at, updated_at)
@@ -2749,21 +3216,23 @@ impl ConsoleStore {
                     .bind(&etag)
                     .bind(&spec_json)
                     .bind(&actor.actor_id)
-                    .bind(&now)
-                    .execute(p)
+                    .bind(now)
+                    .execute(&mut **tx)
                     .await?;
             });
-            (id, sort_order, 1, etag, now.clone())
+            (id, sort_order, 1, etag, now.to_owned())
         };
 
-        self.append_audit(
+        let audit_diff = serde_json::json!({ "version": version });
+        Self::append_audit_tx(
+            wtx,
             actor,
-            Some(&cluster.org_id),
+            Some(org_id),
             Some(cluster_id),
             "topology_resource.upsert",
             kind.as_str(),
             slug,
-            Some(serde_json::json!({ "version": version })),
+            Some(&audit_diff),
         )
         .await?;
 
@@ -2779,8 +3248,110 @@ impl ConsoleStore {
             draft_state: "active".to_owned(),
             updated_by: actor.actor_id.clone(),
             created_at,
-            updated_at: now,
+            updated_at: now.to_owned(),
         })
+    }
+
+    /// Atomically verifies `If-Match` on `target_kind`/`target_slug` inside a write transaction
+    /// BEFORE upserting any sidecar topology resources, extracted Vault secrets, target resource,
+    /// or `admin_audit_log` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_topology_resources_and_secrets_atomic(
+        &self,
+        cluster_id: &str,
+        sidecar_resources: &[(TopologyResourceKind, String, UpsertResourceInput)],
+        target_kind: TopologyResourceKind,
+        target_slug: &str,
+        target_input: UpsertResourceInput,
+        target_if_match: Option<&str>,
+        secrets: &[(String, UpsertSecretInput)],
+        actor: &AuditActor,
+    ) -> Result<TopologyResource, ConsoleError> {
+        validate_slug(target_slug, "slug")?;
+        for (_, slug, _) in sidecar_resources {
+            validate_slug(slug, "slug")?;
+        }
+        for (slug, _) in secrets {
+            validate_slug(slug, "secret")?;
+        }
+        let cluster = self.get_cluster_by_id(cluster_id).await?;
+        let is_pg = self.db_kind == DbKind::Postgres;
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+
+        let mut wtx = self.begin_write_tx().await?;
+
+        // Check target `If-Match` FIRST inside the write transaction before any mutation.
+        let target_etag: Option<String> = on_tx!(&mut wtx, |tx| {
+            let sql = if is_pg {
+                "SELECT etag FROM topology_resources
+                 WHERE cluster_id = $1 AND kind = $2 AND slug = $3 FOR UPDATE"
+            } else {
+                "SELECT etag FROM topology_resources
+                 WHERE cluster_id = $1 AND kind = $2 AND slug = $3"
+            };
+            sqlx::query_scalar(sql)
+                .bind(cluster_id)
+                .bind(target_kind.as_str())
+                .bind(target_slug)
+                .fetch_optional(&mut **tx)
+                .await?
+        });
+        if let Some(ref cur_etag) = target_etag {
+            check_if_match(target_if_match, cur_etag)?;
+        } else if let Some(expected) = target_if_match.map(str::trim)
+            && expected != "*"
+        {
+            return Err(ConsoleError::PreconditionFailed {
+                expected: expected.to_owned(),
+                actual: String::new(),
+            });
+        }
+
+        for (kind, slug, input) in sidecar_resources {
+            Self::upsert_topology_resource_tx(
+                &mut wtx,
+                cluster_id,
+                &cluster.org_id,
+                *kind,
+                slug,
+                input.clone(),
+                None,
+                actor,
+                &now,
+            )
+            .await?;
+        }
+
+        for (slug, secret_input) in secrets {
+            Self::upsert_secret_tx(
+                &mut wtx,
+                &self.vault,
+                &cluster.org_id,
+                slug,
+                secret_input.clone(),
+                None,
+                actor,
+                now_dt,
+            )
+            .await?;
+        }
+
+        let saved = Self::upsert_topology_resource_tx(
+            &mut wtx,
+            cluster_id,
+            &cluster.org_id,
+            target_kind,
+            target_slug,
+            target_input,
+            None,
+            actor,
+            &now,
+        )
+        .await?;
+
+        wtx.commit().await?;
+        Ok(saved)
     }
 
     pub async fn delete_topology_resource(
@@ -2819,54 +3390,182 @@ impl ConsoleStore {
         toml_src: &str,
         actor: &AuditActor,
     ) -> Result<ValidateDraftResult, ConsoleError> {
-        let cluster = self.get_cluster_by_id(cluster_id).await?;
-        let items = ConsoleCompiler::decompose_toml(toml_src)?;
-        let now = now_rfc3339();
+        let res = self
+            .import_toml_with_options(
+                cluster_id,
+                ImportTomlInput {
+                    toml: toml_src.to_owned(),
+                    extract_secrets: false,
+                    preview_only: false,
+                },
+                actor,
+            )
+            .await?;
+        Ok(res.validation)
+    }
 
-        on_db!(&self.pool, |p| {
-            sqlx::query("DELETE FROM topology_resources WHERE cluster_id = $1")
-                .bind(cluster_id)
-                .execute(p)
-                .await?;
+    pub async fn import_toml_with_options(
+        &self,
+        cluster_id: &str,
+        input: ImportTomlInput,
+        actor: &AuditActor,
+    ) -> Result<ImportTomlResult, ConsoleError> {
+        let cluster = self.get_cluster_by_id(cluster_id).await?;
+        let cfg: shunt_config::GatewayConfig = toml::from_str(&input.toml)
+            .map_err(|e| ConsoleError::BadRequest(format!("invalid shunt.toml: {e}")))?;
+
+        let existing_cluster_slugs: HashSet<String> = on_db!(&self.pool, |p| {
+            let rows = sqlx::query(
+                "SELECT slug FROM secrets WHERE org_id = $1 AND scope_type = 'cluster' AND scope_id = $2",
+            )
+            .bind(&cluster.org_id)
+            .bind(cluster_id)
+            .fetch_all(p)
+            .await?;
+            rows.into_iter()
+                .map(|r| r.get::<String, _>("slug"))
+                .collect()
         });
 
+        let (rewritten_cfg, extracted_pairs) = if input.extract_secrets {
+            ConsoleCompiler::extract_inline_secrets(&cfg, &existing_cluster_slugs)?
+        } else {
+            (cfg, Vec::new())
+        };
+
+        let items = ConsoleCompiler::decompose_gateway_config(&rewritten_cfg)?;
+        let extracted_refs: Vec<ExtractedSecretRef> =
+            extracted_pairs.iter().map(|(r, _)| r.clone()).collect();
+
+        if input.preview_only {
+            let now = now_rfc3339();
+            let transient_resources: Vec<TopologyResource> = items
+                .into_iter()
+                .map(|(kind, slug, sort_order, spec)| TopologyResource {
+                    id: format!("preview_{slug}"),
+                    cluster_id: cluster_id.to_owned(),
+                    kind,
+                    slug,
+                    sort_order,
+                    version: 1,
+                    etag: "\"preview\"".to_owned(),
+                    spec,
+                    draft_state: "active".to_owned(),
+                    updated_by: actor.actor_id.clone(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .collect();
+
+            let mut secrets_map = self
+                .resolve_secrets_map_for_resources(
+                    &cluster.org_id,
+                    cluster_id,
+                    &transient_resources,
+                )
+                .await;
+            for (r, plaintext) in &extracted_pairs {
+                secrets_map.insert(r.slug.clone(), Ok(plaintext.clone()));
+            }
+            let validation = ConsoleCompiler::validate_preview_with_resolver(
+                &cluster.slug,
+                &transient_resources,
+                Some(|slug: &str| match secrets_map.get(slug) {
+                    Some(Ok(v)) => Ok(v.clone()),
+                    Some(Err(e)) => Err(ConsoleError::NotFound(e.to_string())),
+                    None => Err(ConsoleError::NotFound(format!(
+                        "referenced secret `secret:{slug}` not found in vault"
+                    ))),
+                }),
+            )?;
+            return Ok(ImportTomlResult {
+                validation,
+                extracted_secrets: extracted_refs,
+            });
+        }
+
+        // Persist extracted secrets (deduplicated by slug) into cluster-scoped Vault.
+        let mut upserted_slugs = HashSet::new();
+        for (r, plaintext) in &extracted_pairs {
+            if upserted_slugs.insert(r.slug.clone()) {
+                self.upsert_secret(
+                    &cluster.org_id,
+                    &r.slug,
+                    UpsertSecretInput {
+                        description: format!("Extracted from shunt.toml ({})", r.path),
+                        scope_type: SecretScopeType::Cluster,
+                        scope_id: cluster_id.to_owned(),
+                        delivery_mode: SecretDeliveryMode::Vault,
+                        value: Some(plaintext.clone()),
+                        env_var_name: None,
+                        metadata: None,
+                    },
+                    None,
+                    actor,
+                )
+                .await?;
+            }
+        }
+
+        let now = now_rfc3339();
+        let mut prepared_rows = Vec::with_capacity(items.len());
         for (kind, slug, sort_order, spec) in items {
             let id = new_id("res");
             let spec_json =
                 serde_json::to_string(&spec).map_err(|e| ConsoleError::Internal(e.to_string()))?;
             let etag = compute_etag(format!("{id}:1:{spec_json}").as_bytes());
-            on_db!(&self.pool, |p| {
+            prepared_rows.push((id, kind, slug, sort_order, etag, spec_json));
+        }
+
+        let extracted_slug_list: Vec<String> = upserted_slugs.into_iter().collect();
+        let audit_diff = serde_json::json!({
+            "extracted_secret_count": extracted_slug_list.len(),
+            "extracted_secret_slugs": extracted_slug_list
+        });
+
+        let mut wtx = self.begin_write_tx().await?;
+        on_tx!(&mut wtx, |tx| {
+            sqlx::query("DELETE FROM topology_resources WHERE cluster_id = $1")
+                .bind(cluster_id)
+                .execute(&mut **tx)
+                .await?;
+            for (id, kind, slug, sort_order, etag, spec_json) in &prepared_rows {
                 sqlx::query(
                     "INSERT INTO topology_resources
                      (id, cluster_id, kind, slug, sort_order, version, etag, spec_json, draft_state, updated_by, created_at, updated_at)
                      VALUES ($1, $2, $3, $4, $5, 1, $6, $7, 'active', $8, $9, $9)",
                 )
-                .bind(&id)
+                .bind(id)
                 .bind(cluster_id)
                 .bind(kind.as_str())
-                .bind(&slug)
-                .bind(sort_order)
-                .bind(&etag)
-                .bind(&spec_json)
+                .bind(slug)
+                .bind(*sort_order)
+                .bind(etag)
+                .bind(spec_json)
                 .bind(&actor.actor_id)
                 .bind(&now)
-                .execute(p)
+                .execute(&mut **tx)
                 .await?;
-            });
-        }
-
-        self.append_audit(
+            }
+        });
+        Self::append_audit_tx(
+            &mut wtx,
             actor,
             Some(&cluster.org_id),
             Some(cluster_id),
             "topology.import_toml",
             "cluster",
             &cluster.slug,
-            None,
+            Some(&audit_diff),
         )
         .await?;
+        wtx.commit().await?;
 
-        self.validate_cluster_draft(cluster_id).await
+        let validation = self.validate_cluster_draft(cluster_id).await?;
+        Ok(ImportTomlResult {
+            validation,
+            extracted_secrets: extracted_refs,
+        })
     }
 
     pub async fn validate_cluster_draft(
@@ -2875,7 +3574,20 @@ impl ConsoleStore {
     ) -> Result<ValidateDraftResult, ConsoleError> {
         let cluster = self.get_cluster_by_id(cluster_id).await?;
         let resources = self.list_topology_resources(cluster_id, None).await?;
-        ConsoleCompiler::validate_preview(&cluster.slug, &resources)
+        let secrets_map = self
+            .resolve_secrets_map_for_resources(&cluster.org_id, cluster_id, &resources)
+            .await;
+        ConsoleCompiler::validate_preview_with_resolver(
+            &cluster.slug,
+            &resources,
+            Some(|slug: &str| match secrets_map.get(slug) {
+                Some(Ok(v)) => Ok(v.clone()),
+                Some(Err(e)) => Err(ConsoleError::NotFound(e.to_string())),
+                None => Err(ConsoleError::NotFound(format!(
+                    "referenced secret `secret:{slug}` not found in vault"
+                ))),
+            }),
+        )
     }
 
     pub async fn publish_revision(
@@ -2886,8 +3598,43 @@ impl ConsoleStore {
     ) -> Result<TopologyRevision, ConsoleError> {
         let cluster = self.get_cluster_by_id(cluster_id).await?;
         let resources = self.list_topology_resources(cluster_id, None).await?;
-        let compiled =
-            ConsoleCompiler::compile_and_verify(&cluster.slug, &resources, input.strict)?;
+        let secrets_map = self
+            .resolve_secrets_map_for_resources(&cluster.org_id, cluster_id, &resources)
+            .await;
+
+        let missing_diags: Vec<DiagnosticItem> = secrets_map
+            .iter()
+            .filter_map(|(slug, res)| {
+                res.as_ref().err().map(|err| DiagnosticItem {
+                    severity: "error".to_owned(),
+                    rule: "vault.secret_missing".to_owned(),
+                    subject: Some(format!("secret:{slug}")),
+                    message: err.to_string(),
+                })
+            })
+            .collect();
+        if !missing_diags.is_empty() {
+            return Err(ConsoleError::Validation {
+                message: format!(
+                    "cannot publish: {} referenced Vault secret(s) could not be resolved",
+                    missing_diags.len()
+                ),
+                diagnostics: missing_diags,
+            });
+        }
+
+        let compiled = ConsoleCompiler::compile_and_verify_with_resolver(
+            &cluster.slug,
+            &resources,
+            input.strict,
+            Some(|slug: &str| match secrets_map.get(slug) {
+                Some(Ok(v)) => Ok(v.clone()),
+                Some(Err(e)) => Err(ConsoleError::NotFound(e.to_string())),
+                None => Err(ConsoleError::NotFound(format!(
+                    "referenced secret `secret:{slug}` not found in vault"
+                ))),
+            }),
+        )?;
         if !compiled.verify_report.passed {
             return Err(ConsoleError::Validation {
                 message: format!(
@@ -3105,31 +3852,9 @@ impl ConsoleStore {
     ) -> Result<shunt_config::TopologyBundleResponse, ConsoleError> {
         let cluster = self.get_cluster_by_id(cluster_id).await?;
         let rev = self.get_revision(cluster_id, revision).await?;
-
-        let mut needed_slugs = Vec::new();
-        collect_secret_slugs_in_toml(&rev.compiled_toml, &mut needed_slugs);
-        let mut resolved_map = BTreeMap::new();
-        for slug in needed_slugs {
-            if let std::collections::btree_map::Entry::Vacant(e) = resolved_map.entry(slug) {
-                let val = self
-                    .resolve_secret_for_cluster(&cluster.org_id, cluster_id, e.key())
-                    .await?;
-                e.insert(val);
-            }
-        }
-
-        let delivered_toml = if resolved_map.is_empty() {
-            rev.compiled_toml.clone()
-        } else {
-            ConsoleCompiler::resolve_secrets_for_delivery(&rev.compiled_toml, |slug| {
-                resolved_map
-                    .get(slug)
-                    .cloned()
-                    .ok_or_else(|| ConsoleError::NotFound(format!("secret `{slug}` not resolved")))
-            })?
-        };
-
-        let digest = sha256_prefixed(delivered_toml.as_bytes());
+        let (delivered_toml, digest) = self
+            .resolve_revision_toml_and_digest(&cluster.org_id, cluster_id, &rev)
+            .await?;
         let signature_b64 = self.signer.sign_revision(rev.revision, &digest);
 
         Ok(shunt_config::TopologyBundleResponse {
@@ -3137,6 +3862,466 @@ impl ConsoleStore {
             digest,
             compiled_toml: delivered_toml,
             signature_b64: Some(signature_b64),
+        })
+    }
+
+    pub async fn get_revision_delivery_digest(
+        &self,
+        cluster_id: &str,
+        org_id: &str,
+        revision: u64,
+    ) -> Result<String, ConsoleError> {
+        let rev = self.get_revision(cluster_id, revision).await?;
+        if !rev.compiled_toml.contains("secret:")
+            && !toml_may_need_ai_sync_defaults(&rev.compiled_toml)
+            && !toml_may_need_mcp_sync_defaults(&rev.compiled_toml)
+            && !toml_may_need_telemetry_defaults(&rev.compiled_toml)
+        {
+            return Ok(rev.digest);
+        }
+        let (_, digest) = self
+            .resolve_revision_toml_and_digest(org_id, cluster_id, &rev)
+            .await?;
+        Ok(digest)
+    }
+
+    async fn resolve_revision_toml_and_digest(
+        &self,
+        org_id: &str,
+        cluster_id: &str,
+        rev: &TopologyRevision,
+    ) -> Result<(String, String), ConsoleError> {
+        let mut needed_slugs = Vec::new();
+        collect_secret_slugs_in_toml(&rev.compiled_toml, &mut needed_slugs);
+        if needed_slugs.is_empty()
+            && !toml_may_need_ai_sync_defaults(&rev.compiled_toml)
+            && !toml_may_need_mcp_sync_defaults(&rev.compiled_toml)
+            && !toml_may_need_telemetry_defaults(&rev.compiled_toml)
+        {
+            return Ok((rev.compiled_toml.clone(), rev.digest.clone()));
+        }
+
+        let mut resolved_map = BTreeMap::new();
+        for slug in needed_slugs {
+            if let std::collections::btree_map::Entry::Vacant(e) = resolved_map.entry(slug) {
+                let val = self
+                    .resolve_secret_for_cluster(org_id, cluster_id, e.key())
+                    .await?;
+                e.insert(val);
+            }
+        }
+
+        let delivered_toml = ConsoleCompiler::resolve_secrets_for_delivery_with_revision(
+            &rev.compiled_toml,
+            Some(rev.revision),
+            |slug| {
+                resolved_map
+                    .get(slug)
+                    .cloned()
+                    .ok_or_else(|| ConsoleError::NotFound(format!("secret `{slug}` not resolved")))
+            },
+        )?;
+
+        if delivered_toml == rev.compiled_toml {
+            return Ok((rev.compiled_toml.clone(), rev.digest.clone()));
+        }
+        let digest = sha256_prefixed(delivered_toml.as_bytes());
+        Ok((delivered_toml, digest))
+    }
+
+    async fn resolve_secrets_map_for_resources(
+        &self,
+        org_id: &str,
+        cluster_id: &str,
+        resources: &[TopologyResource],
+    ) -> BTreeMap<String, Result<String, ConsoleError>> {
+        let mut needed = Vec::new();
+        for res in resources {
+            if res.draft_state != "deleted" {
+                collect_secret_slugs_in_json(&res.spec, &mut needed);
+            }
+        }
+        let mut map = BTreeMap::new();
+        for slug in needed {
+            if let std::collections::btree_map::Entry::Vacant(e) = map.entry(slug) {
+                let res = self
+                    .resolve_secret_for_cluster(org_id, cluster_id, e.key())
+                    .await;
+                e.insert(res);
+            }
+        }
+        map
+    }
+
+    async fn resolve_secrets_map_for_toml(
+        &self,
+        org_id: &str,
+        cluster_id: &str,
+        toml_src: &str,
+    ) -> BTreeMap<String, Result<String, ConsoleError>> {
+        let mut needed = Vec::new();
+        collect_secret_slugs_in_toml(toml_src, &mut needed);
+        let mut map = BTreeMap::new();
+        for slug in needed {
+            if let std::collections::btree_map::Entry::Vacant(e) = map.entry(slug) {
+                let res = self
+                    .resolve_secret_for_cluster(org_id, cluster_id, e.key())
+                    .await;
+                e.insert(res);
+            }
+        }
+        map
+    }
+
+    pub async fn reorder_routes(
+        &self,
+        cluster_id: &str,
+        route_slugs: &[String],
+        if_match: Option<&str>,
+        actor: &AuditActor,
+    ) -> Result<Vec<TopologyResource>, ConsoleError> {
+        let cluster = self.get_cluster_by_id(cluster_id).await?;
+        let existing = self
+            .list_topology_resources(cluster_id, Some(TopologyResourceKind::Route))
+            .await?;
+        let current_etag = compute_routes_collection_etag(&existing);
+        check_if_match(if_match, &current_etag)?;
+
+        let mut seen = HashSet::with_capacity(route_slugs.len());
+        for slug in route_slugs {
+            if !seen.insert(slug.as_str()) {
+                return Err(ConsoleError::BadRequest(format!(
+                    "duplicate route slug `{slug}` in reorder request"
+                )));
+            }
+        }
+
+        let existing_by_slug: BTreeMap<&str, &TopologyResource> =
+            existing.iter().map(|r| (r.slug.as_str(), r)).collect();
+
+        for slug in route_slugs {
+            if !existing_by_slug.contains_key(slug.as_str()) {
+                return Err(ConsoleError::BadRequest(format!(
+                    "unknown route slug `{slug}` in reorder request"
+                )));
+            }
+        }
+        if route_slugs.len() != existing.len() {
+            let missing: Vec<&str> = existing
+                .iter()
+                .filter(|r| !seen.contains(r.slug.as_str()))
+                .map(|r| r.slug.as_str())
+                .collect();
+            return Err(ConsoleError::BadRequest(format!(
+                "reorder request must include every existing route slug (missing: {})",
+                missing.join(", ")
+            )));
+        }
+
+        let previous_order: Vec<String> = existing.iter().map(|r| r.slug.clone()).collect();
+        let now = now_rfc3339();
+        let mut updates = Vec::with_capacity(route_slugs.len());
+        for (idx, slug) in route_slugs.iter().enumerate() {
+            let res = existing_by_slug[slug.as_str()];
+            let new_ver = res.version + 1;
+            let spec_json = serde_json::to_string(&res.spec)
+                .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+            let new_etag =
+                compute_etag(format!("{}:{new_ver}:{idx}:{spec_json}", res.id).as_bytes());
+            updates.push((res.id.clone(), idx as i64, new_ver, new_etag));
+        }
+
+        let audit_diff = serde_json::json!({
+            "previous_order": previous_order,
+            "new_order": route_slugs
+        });
+        let mut wtx = self.begin_write_tx().await?;
+        on_tx!(&mut wtx, |tx| {
+            for (id, sort_order, version, etag) in &updates {
+                sqlx::query(
+                    "UPDATE topology_resources
+                     SET sort_order = $1, version = $2, etag = $3, updated_by = $4, updated_at = $5
+                     WHERE id = $6",
+                )
+                .bind(*sort_order)
+                .bind(*version)
+                .bind(etag)
+                .bind(&actor.actor_id)
+                .bind(&now)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            }
+        });
+        Self::append_audit_tx(
+            &mut wtx,
+            actor,
+            Some(&cluster.org_id),
+            Some(cluster_id),
+            "routes.reorder",
+            "cluster",
+            &cluster.slug,
+            Some(&audit_diff),
+        )
+        .await?;
+        wtx.commit().await?;
+
+        self.list_topology_resources(cluster_id, Some(TopologyResourceKind::Route))
+            .await
+    }
+
+    pub async fn simulate_cluster(
+        &self,
+        cluster_id: &str,
+        input: SimulateClusterInput,
+    ) -> Result<SimulateOutputDto, ConsoleError> {
+        validate_simulation_input(&input)?;
+        let cluster = self.get_cluster_by_id(cluster_id).await?;
+
+        let target_trimmed = input.target.trim();
+        let (cfg, secrets_map) = if target_trimmed == "draft" {
+            let resources = self.list_topology_resources(cluster_id, None).await?;
+            let secrets_map = self
+                .resolve_secrets_map_for_resources(&cluster.org_id, cluster_id, &resources)
+                .await;
+            let compiled = ConsoleCompiler::compile_and_verify_with_resolver(
+                &cluster.slug,
+                &resources,
+                false,
+                Some(|slug: &str| match secrets_map.get(slug) {
+                    Some(Ok(v)) => Ok(v.clone()),
+                    Some(Err(e)) => Err(ConsoleError::NotFound(e.to_string())),
+                    None => Err(ConsoleError::NotFound(format!(
+                        "referenced secret `secret:{slug}` not found in vault"
+                    ))),
+                }),
+            )?;
+            (compiled.config, secrets_map)
+        } else {
+            let rev_str = target_trimmed
+                .strip_prefix("revision:")
+                .unwrap_or(target_trimmed);
+            let rev_num = rev_str.parse::<u64>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                ConsoleError::BadRequest(format!(
+                    "invalid simulation target `{}`; expected `draft`, `<revision>`, or `revision:<N>`",
+                    input.target
+                ))
+            })?;
+            let rev = self.get_revision(cluster_id, rev_num).await?;
+            let cfg: shunt_config::GatewayConfig =
+                toml::from_str(&rev.compiled_toml).map_err(|e| {
+                    ConsoleError::Internal(format!(
+                        "stored revision #{rev_num} TOML is invalid: {e}"
+                    ))
+                })?;
+            let secrets_map = self
+                .resolve_secrets_map_for_toml(&cluster.org_id, cluster_id, &rev.compiled_toml)
+                .await;
+            (cfg, secrets_map)
+        };
+
+        let sim_cfg = prepare_config_for_simulation(&cfg, |slug| match secrets_map.get(slug) {
+            Some(Ok(v)) => Ok(v.clone()),
+            Some(Err(e)) => Err(ConsoleError::NotFound(e.to_string())),
+            None => Err(ConsoleError::NotFound(format!(
+                "referenced secret `secret:{slug}` not found in vault"
+            ))),
+        })?;
+
+        let sim_input = shunt_config::SimulateInput {
+            method: input.method.trim().to_ascii_uppercase(),
+            host: input
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            path: input.path.trim().to_owned(),
+            headers: input.headers,
+        };
+
+        let registry = build_validation_registry();
+        let resolved_secrets: Vec<String> = secrets_map
+            .values()
+            .filter_map(|r| r.as_ref().ok().cloned())
+            .filter(|s| s.len() >= 4)
+            .collect();
+
+        let out = shunt_config::simulate_request_with_registry(&sim_cfg, &registry, &sim_input)
+            .map_err(|err| {
+                let mut msg = err.to_string();
+                for sec in &resolved_secrets {
+                    if msg.contains(sec) {
+                        msg = msg.replace(sec, "[REDACTED]");
+                    }
+                }
+                ConsoleError::Validation {
+                    message: msg.clone(),
+                    diagnostics: vec![DiagnosticItem {
+                        severity: "error".to_owned(),
+                        rule: "simulate.compile".to_owned(),
+                        subject: None,
+                        message: msg,
+                    }],
+                }
+            })?;
+
+        Ok(SimulateOutputDto::from(out))
+    }
+
+    pub async fn diff_topology(
+        &self,
+        cluster_id: &str,
+        rev_spec: &str,
+        against_spec: Option<&str>,
+    ) -> Result<RevisionDiffResult, ConsoleError> {
+        let _cluster = self.get_cluster_by_id(cluster_id).await?;
+
+        #[derive(Clone, Copy)]
+        enum RefTarget {
+            Empty,
+            Draft,
+            Revision(u64),
+        }
+
+        let parse_target = |raw: &str, allow_zero: bool| -> Result<RefTarget, ConsoleError> {
+            let trimmed = raw.trim();
+            if trimmed == "draft" {
+                return Ok(RefTarget::Draft);
+            }
+            if trimmed == "0" && allow_zero {
+                return Ok(RefTarget::Empty);
+            }
+            let num = trimmed
+                .strip_prefix("revision:")
+                .unwrap_or(trimmed)
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    ConsoleError::BadRequest(format!("invalid revision reference `{raw}`"))
+                })?;
+            Ok(RefTarget::Revision(num))
+        };
+
+        let target_ref = parse_target(rev_spec, false)?;
+        let target_label = match target_ref {
+            RefTarget::Draft => "draft".to_owned(),
+            RefTarget::Revision(n) => n.to_string(),
+            RefTarget::Empty => "0".to_owned(),
+        };
+
+        let (base_ref, base_label) = match against_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let parsed = parse_target(raw, true)?;
+                let lbl = match parsed {
+                    RefTarget::Empty => "0".to_owned(),
+                    RefTarget::Draft => "draft".to_owned(),
+                    RefTarget::Revision(n) => n.to_string(),
+                };
+                (parsed, lbl)
+            }
+            None => match target_ref {
+                RefTarget::Revision(n) if n > 1 => {
+                    (RefTarget::Revision(n - 1), (n - 1).to_string())
+                }
+                RefTarget::Revision(_) => (RefTarget::Empty, "0".to_owned()),
+                RefTarget::Draft => {
+                    let latest: i64 = on_db!(&self.pool, |p| {
+                        sqlx::query_scalar(
+                            "SELECT COALESCE(MAX(revision), 0) FROM topology_revisions WHERE cluster_id = $1",
+                        )
+                        .bind(cluster_id)
+                        .fetch_one(p)
+                        .await?
+                    });
+                    if latest > 0 {
+                        let rev = latest as u64;
+                        (RefTarget::Revision(rev), rev.to_string())
+                    } else {
+                        (RefTarget::Empty, "0".to_owned())
+                    }
+                }
+                RefTarget::Empty => (RefTarget::Empty, "0".to_owned()),
+            },
+        };
+
+        let load_side = |side: RefTarget| async move {
+            match side {
+                RefTarget::Empty => Ok::<_, ConsoleError>((String::new(), None, Vec::new())),
+                RefTarget::Draft => {
+                    let resources = self.list_topology_resources(cluster_id, None).await?;
+                    match ConsoleCompiler::assemble_gateway_config(&resources) {
+                        Ok(cfg) => {
+                            let mut val = serde_json::to_value(&cfg)
+                                .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                            redact_inline_secrets_preserving_refs(&mut val);
+                            let redacted_cfg: shunt_config::GatewayConfig =
+                                serde_json::from_value(val)
+                                    .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                            let redacted_toml = toml::to_string_pretty(&redacted_cfg)
+                                .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                            let digest = sha256_prefixed(redacted_toml.as_bytes());
+                            let items: Vec<(TopologyResourceKind, String, Value)> =
+                                ConsoleCompiler::decompose_gateway_config(&redacted_cfg)?
+                                    .into_iter()
+                                    .map(|(k, s, _, spec)| (k, s, spec))
+                                    .collect();
+                            Ok((redacted_toml, Some(digest), items))
+                        }
+                        Err(_) => {
+                            let items: Vec<(TopologyResourceKind, String, Value)> = resources
+                                .into_iter()
+                                .filter(|r| r.draft_state != "deleted")
+                                .map(|r| (r.kind, r.slug, r.spec))
+                                .collect();
+                            Ok((String::new(), None, items))
+                        }
+                    }
+                }
+                RefTarget::Revision(n) => {
+                    let rev = self.get_revision(cluster_id, n).await?;
+                    let cfg: shunt_config::GatewayConfig = toml::from_str(&rev.compiled_toml)
+                        .map_err(|e| {
+                            ConsoleError::Internal(format!(
+                                "stored revision #{n} TOML parse failed: {e}"
+                            ))
+                        })?;
+                    let mut val = serde_json::to_value(&cfg)
+                        .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                    redact_inline_secrets_preserving_refs(&mut val);
+                    let redacted_cfg: shunt_config::GatewayConfig = serde_json::from_value(val)
+                        .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                    let redacted_toml = toml::to_string_pretty(&redacted_cfg)
+                        .map_err(|e| ConsoleError::Internal(e.to_string()))?;
+                    let items: Vec<(TopologyResourceKind, String, Value)> =
+                        ConsoleCompiler::decompose_gateway_config(&redacted_cfg)?
+                            .into_iter()
+                            .map(|(k, s, _, spec)| (k, s, spec))
+                            .collect();
+                    Ok((redacted_toml, Some(rev.digest), items))
+                }
+            }
+        };
+
+        let (base_toml, base_digest, base_items) = load_side(base_ref).await?;
+        let (target_toml, target_digest, target_items) = load_side(target_ref).await?;
+
+        let unified = unified_toml_diff(
+            &format!("a/shunt.toml (rev {base_label})"),
+            &format!("b/shunt.toml (rev {target_label})"),
+            &base_toml,
+            &target_toml,
+        );
+        let structured = compute_structured_diff(&base_items, &target_items);
+
+        Ok(RevisionDiffResult {
+            revision: target_label,
+            against: base_label,
+            base_digest,
+            target_digest,
+            unified_toml_diff: unified,
+            structured,
         })
     }
 
@@ -3162,27 +4347,24 @@ impl ConsoleStore {
     // Channel 2: Synced State Tables (`control_events` + `control_state_current`)
     // =========================================================================
 
-    pub async fn upsert_synced_state(
-        &self,
+    pub(crate) async fn upsert_synced_state_tx(
+        wtx: &mut WriteTx<'_>,
         cluster_id: &str,
         namespace: &str,
         item_key: &str,
-        payload: Value,
-        actor: &AuditActor,
+        payload: &Value,
+        now: &str,
     ) -> Result<ControlEvent, ConsoleError> {
-        let cluster = self.get_cluster_by_id(cluster_id).await?;
         validate_namespace(namespace)?;
         if item_key.trim().is_empty() {
             return Err(ConsoleError::BadRequest(
                 "item_key cannot be empty".to_owned(),
             ));
         }
-        let now = now_rfc3339();
         let payload_json =
-            serde_json::to_string(&payload).map_err(|e| ConsoleError::Internal(e.to_string()))?;
+            serde_json::to_string(payload).map_err(|e| ConsoleError::Internal(e.to_string()))?;
 
-        let seq: i64 = on_db!(&self.pool, |p| {
-            let mut tx = p.begin().await?;
+        let seq: i64 = on_tx!(wtx, |tx| {
             let seq: i64 = sqlx::query_scalar(
                 "INSERT INTO control_events (cluster_id, namespace, item_key, op, payload_json, created_at)
                  VALUES ($1, $2, $3, 'upsert', $4, $5)
@@ -3192,8 +4374,8 @@ impl ConsoleStore {
             .bind(namespace)
             .bind(item_key)
             .bind(&payload_json)
-            .bind(&now)
-            .fetch_one(&mut *tx)
+            .bind(now)
+            .fetch_one(&mut **tx)
             .await?;
 
             sqlx::query(
@@ -3207,45 +4389,109 @@ impl ConsoleStore {
             .bind(item_key)
             .bind(seq)
             .bind(&payload_json)
-            .bind(&now)
-            .execute(&mut *tx)
+            .bind(now)
+            .execute(&mut **tx)
             .await?;
 
-            tx.commit().await?;
             seq
         });
 
-        let seq_u64 = seq as u64;
-        self.append_audit(
+        Ok(ControlEvent {
+            seq: seq as u64,
+            cluster_id: cluster_id.to_owned(),
+            namespace: namespace.to_owned(),
+            item_key: item_key.to_owned(),
+            op: "upsert".to_owned(),
+            payload: Some(payload.clone()),
+            created_at: now.to_owned(),
+        })
+    }
+
+    pub(crate) async fn delete_synced_state_tx(
+        wtx: &mut WriteTx<'_>,
+        cluster_id: &str,
+        namespace: &str,
+        item_key: &str,
+        now: &str,
+    ) -> Result<ControlEvent, ConsoleError> {
+        validate_namespace(namespace)?;
+
+        let seq: i64 = on_tx!(wtx, |tx| {
+            let seq: i64 = sqlx::query_scalar(
+                "INSERT INTO control_events (cluster_id, namespace, item_key, op, payload_json, created_at)
+                 VALUES ($1, $2, $3, 'delete', NULL, $4)
+                 RETURNING seq",
+            )
+            .bind(cluster_id)
+            .bind(namespace)
+            .bind(item_key)
+            .bind(now)
+            .fetch_one(&mut **tx)
+            .await?;
+
+            sqlx::query(
+                "DELETE FROM control_state_current
+                 WHERE cluster_id = $1 AND namespace = $2 AND item_key = $3",
+            )
+            .bind(cluster_id)
+            .bind(namespace)
+            .bind(item_key)
+            .execute(&mut **tx)
+            .await?;
+
+            seq
+        });
+
+        Ok(ControlEvent {
+            seq: seq as u64,
+            cluster_id: cluster_id.to_owned(),
+            namespace: namespace.to_owned(),
+            item_key: item_key.to_owned(),
+            op: "delete".to_owned(),
+            payload: None,
+            created_at: now.to_owned(),
+        })
+    }
+
+    pub async fn upsert_synced_state(
+        &self,
+        cluster_id: &str,
+        namespace: &str,
+        item_key: &str,
+        payload: Value,
+        actor: &AuditActor,
+    ) -> Result<ControlEvent, ConsoleError> {
+        let cluster = self.get_cluster_by_id(cluster_id).await?;
+        let now = now_rfc3339();
+        let mut wtx = self.begin_write_tx().await?;
+        let ev =
+            Self::upsert_synced_state_tx(&mut wtx, cluster_id, namespace, item_key, &payload, &now)
+                .await?;
+        let audit_diff = serde_json::json!({ "seq": ev.seq });
+        Self::append_audit_tx(
+            &mut wtx,
             actor,
             Some(&cluster.org_id),
             Some(cluster_id),
             "synced_state.upsert",
             namespace,
             item_key,
-            Some(serde_json::json!({ "seq": seq_u64 })),
+            Some(&audit_diff),
         )
         .await?;
+        wtx.commit().await?;
 
         self.emit_event(ClusterBusEvent::StateDelta {
             cluster_id: cluster_id.to_owned(),
-            seq: seq_u64,
-            namespace: namespace.to_owned(),
-            item_key: item_key.to_owned(),
-            op: "upsert".to_owned(),
-            payload: Some(payload.clone()),
-        })
-        .await;
-
-        Ok(ControlEvent {
-            seq: seq_u64,
-            cluster_id: cluster_id.to_owned(),
+            seq: ev.seq,
             namespace: namespace.to_owned(),
             item_key: item_key.to_owned(),
             op: "upsert".to_owned(),
             payload: Some(payload),
-            created_at: now,
         })
+        .await;
+
+        Ok(ev)
     }
 
     pub async fn delete_synced_state(
@@ -3256,52 +4502,27 @@ impl ConsoleStore {
         actor: &AuditActor,
     ) -> Result<ControlEvent, ConsoleError> {
         let cluster = self.get_cluster_by_id(cluster_id).await?;
-        validate_namespace(namespace)?;
         let now = now_rfc3339();
-
-        let seq: i64 = on_db!(&self.pool, |p| {
-            let mut tx = p.begin().await?;
-            let seq: i64 = sqlx::query_scalar(
-                "INSERT INTO control_events (cluster_id, namespace, item_key, op, payload_json, created_at)
-                 VALUES ($1, $2, $3, 'delete', NULL, $4)
-                 RETURNING seq",
-            )
-            .bind(cluster_id)
-            .bind(namespace)
-            .bind(item_key)
-            .bind(&now)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "DELETE FROM control_state_current
-                 WHERE cluster_id = $1 AND namespace = $2 AND item_key = $3",
-            )
-            .bind(cluster_id)
-            .bind(namespace)
-            .bind(item_key)
-            .execute(&mut *tx)
-            .await?;
-
-            tx.commit().await?;
-            seq
-        });
-
-        let seq_u64 = seq as u64;
-        self.append_audit(
+        let mut wtx = self.begin_write_tx().await?;
+        let ev =
+            Self::delete_synced_state_tx(&mut wtx, cluster_id, namespace, item_key, &now).await?;
+        let audit_diff = serde_json::json!({ "seq": ev.seq });
+        Self::append_audit_tx(
+            &mut wtx,
             actor,
             Some(&cluster.org_id),
             Some(cluster_id),
             "synced_state.delete",
             namespace,
             item_key,
-            Some(serde_json::json!({ "seq": seq_u64 })),
+            Some(&audit_diff),
         )
         .await?;
+        wtx.commit().await?;
 
         self.emit_event(ClusterBusEvent::StateDelta {
             cluster_id: cluster_id.to_owned(),
-            seq: seq_u64,
+            seq: ev.seq,
             namespace: namespace.to_owned(),
             item_key: item_key.to_owned(),
             op: "delete".to_owned(),
@@ -3309,15 +4530,7 @@ impl ConsoleStore {
         })
         .await;
 
-        Ok(ControlEvent {
-            seq: seq_u64,
-            cluster_id: cluster_id.to_owned(),
-            namespace: namespace.to_owned(),
-            item_key: item_key.to_owned(),
-            op: "delete".to_owned(),
-            payload: None,
-            created_at: now,
-        })
+        Ok(ev)
     }
 
     pub async fn get_namespace_full_sync(
@@ -3552,29 +4765,33 @@ impl ConsoleStore {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn append_audit(
-        &self,
+    pub(crate) async fn append_audit_tx(
+        wtx: &mut WriteTx<'_>,
         actor: &AuditActor,
         org_id: Option<&str>,
         cluster_id: Option<&str>,
         action: &str,
         resource_type: &str,
         resource_id: &str,
-        diff: Option<Value>,
+        diff: Option<&Value>,
     ) -> Result<u64, ConsoleError> {
         let ts = now_rfc3339();
         let diff_json = diff
-            .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| ConsoleError::Internal(e.to_string()))?;
 
-        let seq: i64 = on_db!(&self.pool, |p| {
-            let mut tx = p.begin().await?;
+        let is_pg = matches!(wtx, WriteTx::Postgres { .. });
+        let seq: i64 = on_tx!(wtx, |tx| {
+            if is_pg {
+                sqlx::query("SELECT pg_advisory_xact_lock(732419)")
+                    .execute(&mut **tx)
+                    .await?;
+            }
             let prev: Option<(i64, String)> = sqlx::query_as(
                 "SELECT seq, entry_hash FROM admin_audit_log ORDER BY seq DESC LIMIT 1",
             )
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
 
             let (next_seq, prev_hash) = match prev {
@@ -3612,27 +4829,147 @@ impl ConsoleStore {
             .bind(&diff_json)
             .bind(&prev_hash)
             .bind(&entry_hash)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
-            tx.commit().await?;
+            sqlx::query(
+                "INSERT INTO admin_audit_chain_head (id, last_seq, last_entry_hash, updated_at)
+                 VALUES (1, $1, $2, $3)
+                 ON CONFLICT (id) DO UPDATE
+                 SET last_seq = EXCLUDED.last_seq,
+                     last_entry_hash = EXCLUDED.last_entry_hash,
+                     updated_at = EXCLUDED.updated_at",
+            )
+            .bind(next_seq)
+            .bind(&entry_hash)
+            .bind(&ts)
+            .execute(&mut **tx)
+            .await?;
+
             next_seq
         });
 
         Ok(seq as u64)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_audit(
+        &self,
+        actor: &AuditActor,
+        org_id: Option<&str>,
+        cluster_id: Option<&str>,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+        diff: Option<Value>,
+    ) -> Result<u64, ConsoleError> {
+        let mut wtx = self.begin_write_tx().await?;
+        let seq = Self::append_audit_tx(
+            &mut wtx,
+            actor,
+            org_id,
+            cluster_id,
+            action,
+            resource_type,
+            resource_id,
+            diff.as_ref(),
+        )
+        .await?;
+        wtx.commit().await?;
+        Ok(seq)
+    }
+
     pub async fn list_admin_audit(&self, limit: i64) -> Result<Vec<AdminAuditEntry>, ConsoleError> {
+        self.list_admin_audit_scoped(None, None, None, limit).await
+    }
+
+    pub async fn list_admin_audit_scoped(
+        &self,
+        allowed_scopes: Option<&[(Option<String>, Option<String>)]>,
+        org_id: Option<&str>,
+        cluster_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AdminAuditEntry>, ConsoleError> {
+        enum BindVal {
+            Text(String),
+            Int(i64),
+        }
+
         let clamped = limit.clamp(1, 500);
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<BindVal> = Vec::new();
+        let mut idx = 1usize;
+
+        if let Some(scopes) = allowed_scopes {
+            if scopes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut scope_clauses = Vec::new();
+            for (org_opt, cls_opt) in scopes {
+                match (org_opt, cls_opt) {
+                    (None, None) => {
+                        scope_clauses.clear();
+                        break;
+                    }
+                    (Some(oid), Some(cid)) => {
+                        let o_ph = idx;
+                        let c_ph = idx + 1;
+                        scope_clauses.push(format!("(org_id = ${o_ph} AND cluster_id = ${c_ph})"));
+                        binds.push(BindVal::Text(oid.clone()));
+                        binds.push(BindVal::Text(cid.clone()));
+                        idx += 2;
+                    }
+                    (Some(oid), None) => {
+                        scope_clauses.push(format!("org_id = ${idx}"));
+                        binds.push(BindVal::Text(oid.clone()));
+                        idx += 1;
+                    }
+                    (None, Some(cid)) => {
+                        scope_clauses.push(format!("cluster_id = ${idx}"));
+                        binds.push(BindVal::Text(cid.clone()));
+                        idx += 1;
+                    }
+                }
+            }
+            if !scope_clauses.is_empty() {
+                clauses.push(format!("({})", scope_clauses.join(" OR ")));
+            }
+        }
+
+        if let Some(oid) = org_id {
+            clauses.push(format!("org_id = ${idx}"));
+            binds.push(BindVal::Text(oid.to_owned()));
+            idx += 1;
+        }
+        if let Some(cid) = cluster_id {
+            clauses.push(format!("cluster_id = ${idx}"));
+            binds.push(BindVal::Text(cid.to_owned()));
+            idx += 1;
+        }
+
+        let where_sql = if clauses.is_empty() {
+            "1 = 1".to_owned()
+        } else {
+            clauses.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT seq, ts, actor_type, actor_id, actor_ip, org_id, cluster_id,
+                    action, resource_type, resource_id, diff_json, prev_hash, entry_hash
+             FROM admin_audit_log
+             WHERE {where_sql}
+             ORDER BY seq DESC LIMIT ${idx}"
+        );
+        binds.push(BindVal::Int(clamped));
+
         let items = on_db!(&self.pool, |p| {
-            let rows = sqlx::query(
-                "SELECT seq, ts, actor_type, actor_id, actor_ip, org_id, cluster_id,
-                        action, resource_type, resource_id, diff_json, prev_hash, entry_hash
-                 FROM admin_audit_log ORDER BY seq DESC LIMIT $1",
-            )
-            .bind(clamped)
-            .fetch_all(p)
-            .await?;
+            let mut q = sqlx::query(&sql);
+            for b in &binds {
+                q = match b {
+                    BindVal::Text(s) => q.bind(s),
+                    BindVal::Int(i) => q.bind(*i),
+                };
+            }
+            let rows = q.fetch_all(p).await?;
             rows.into_iter()
                 .map(|r| {
                     let diff_opt: Option<String> = r.get("diff_json");
@@ -3737,6 +5074,49 @@ impl ConsoleStore {
             expected_prev = r.entry_hash.clone();
         }
 
+        let head: Option<(i64, String)> = on_db!(&self.pool, |p| {
+            sqlx::query_as(
+                "SELECT last_seq, last_entry_hash FROM admin_audit_chain_head WHERE id = 1",
+            )
+            .fetch_optional(p)
+            .await?
+        });
+
+        if let Some((expected_last_seq, expected_last_hash)) = head {
+            let expected_last_seq = expected_last_seq as u64;
+            match rows.last() {
+                None if expected_last_seq > 0 => {
+                    return Ok(AuditChainVerification {
+                        valid: false,
+                        checked_entries: 0,
+                        first_tampered_seq: Some(1),
+                        message: Some(format!(
+                            "audit log truncated: chain head expects seq {expected_last_seq}, but table is empty"
+                        )),
+                    });
+                }
+                Some(last)
+                    if last.seq != expected_last_seq || last.entry_hash != expected_last_hash =>
+                {
+                    let tampered_seq = if last.seq < expected_last_seq {
+                        last.seq + 1
+                    } else {
+                        last.seq
+                    };
+                    return Ok(AuditChainVerification {
+                        valid: false,
+                        checked_entries: rows.len(),
+                        first_tampered_seq: Some(tampered_seq),
+                        message: Some(format!(
+                            "audit chain head mismatch: expected tail seq {expected_last_seq}, found seq {}",
+                            last.seq
+                        )),
+                    });
+                }
+                _ => {}
+            }
+        }
+
         Ok(AuditChainVerification {
             valid: true,
             checked_entries: rows.len(),
@@ -3833,11 +5213,14 @@ async fn run_pg_notify_bridge(pool: PgPool, bus: broadcast::Sender<ClusterBusEve
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
-fn check_if_match(if_match: Option<&str>, current_etag: &str) -> Result<(), ConsoleError> {
+pub(crate) fn check_if_match(
+    if_match: Option<&str>,
+    current_etag: &str,
+) -> Result<(), ConsoleError> {
     let Some(expected) = if_match else {
         return Ok(());
     };
@@ -3884,10 +5267,105 @@ fn compute_audit_hash(
     sha256_hex(material.as_bytes())
 }
 
+/// Computes an HTTP `ETag` over an ordered route resource collection so `GET .../routes`
+/// and `PUT .../routes:reorder` share optimistic concurrency semantics.
+pub fn compute_routes_collection_etag(routes: &[TopologyResource]) -> String {
+    let mut material = String::new();
+    for r in routes {
+        use std::fmt::Write as _;
+        let _ = write!(
+            material,
+            "{}:{}:{}:{};",
+            r.slug, r.sort_order, r.version, r.etag
+        );
+    }
+    compute_etag(material.as_bytes())
+}
+
+fn validate_simulation_input(input: &SimulateClusterInput) -> Result<(), ConsoleError> {
+    let method = input.method.trim();
+    if method.is_empty()
+        || !method.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            ) || b.is_ascii_alphanumeric()
+        })
+    {
+        return Err(ConsoleError::BadRequest(format!(
+            "invalid HTTP method `{}`",
+            input.method
+        )));
+    }
+    let path = input.path.trim();
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(ConsoleError::BadRequest(format!(
+            "invalid request path `{}` (must start with `/`)",
+            input.path
+        )));
+    }
+    if let Some(host) = input.host.as_deref()
+        && host.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(ConsoleError::BadRequest("invalid host header".to_owned()));
+    }
+    for (k, v) in &input.headers {
+        let name = k.trim();
+        if name.is_empty()
+            || !name.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                ) || b.is_ascii_alphanumeric()
+            })
+        {
+            return Err(ConsoleError::BadRequest(format!(
+                "invalid header name `{k}`"
+            )));
+        }
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
+            return Err(ConsoleError::BadRequest(format!(
+                "invalid header value for `{k}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn derive_node_status(
     last_hb_str: &str,
     cluster_updated_str: &str,
+    node_created_str: &str,
     now: DateTime<Utc>,
     active_revision: u64,
     active_digest: &str,
@@ -3923,6 +5401,14 @@ fn derive_node_status(
             if cluster_age <= 30 {
                 return NodeStatus::Converging;
             }
+            if active_revision == 0 {
+                let node_age = DateTime::parse_from_rfc3339(node_created_str)
+                    .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+                    .unwrap_or(999);
+                if node_age <= 30 {
+                    return NodeStatus::Converging;
+                }
+            }
             return NodeStatus::Drifted;
         }
     }
@@ -3932,6 +5418,27 @@ fn derive_node_status(
         }
     }
     NodeStatus::Synced
+}
+
+fn collect_secret_slugs_in_json(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            if let Some(slug) = s.strip_prefix("secret:") {
+                out.push(slug.trim().to_owned());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_secret_slugs_in_json(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map {
+                collect_secret_slugs_in_json(v, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_secret_slugs_in_toml(toml_src: &str, out: &mut Vec<String>) {
@@ -3958,6 +5465,31 @@ fn collect_secret_slugs_in_toml_val(val: &toml::Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+fn row_to_team<R: Row>(r: R) -> Team
+where
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    for<'a> String: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+    for<'a> Option<f64>: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+{
+    Team {
+        id: r.get("id"),
+        org_id: r.get("org_id"),
+        slug: r.get("slug"),
+        name: r.get("name"),
+        budget_usd: r.get("budget_usd"),
+        soft_limit_usd: r.get("soft_limit_usd"),
+        budget_window: r.get("budget_window"),
+        max_key_budget_usd: r.get("max_key_budget_usd"),
+        allowed_models: serde_json::from_str(&r.get::<String, _>("allowed_models_json"))
+            .unwrap_or_default(),
+        allowed_providers: serde_json::from_str(&r.get::<String, _>("allowed_providers_json"))
+            .unwrap_or_default(),
+        etag: r.get("etag"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     }
 }
 
@@ -3988,6 +5520,9 @@ where
     for<'a> Option<String>: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
     for<'a> i64: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
 {
+    let mut metadata: Value =
+        serde_json::from_str(&r.get::<String, _>("metadata_json")).unwrap_or_default();
+    refresh_x509_metadata(&mut metadata, Utc::now());
     SecretMeta {
         id: r.get("id"),
         org_id: r.get("org_id"),
@@ -4000,7 +5535,7 @@ where
             .unwrap_or(SecretDeliveryMode::Vault),
         env_var_name: r.get("env_var_name"),
         key_version: r.get("key_version"),
-        metadata: serde_json::from_str(&r.get::<String, _>("metadata_json")).unwrap_or_default(),
+        metadata,
         etag: r.get("etag"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -4261,5 +5796,1219 @@ mod tests {
         let verification = store.verify_admin_audit_chain().await.unwrap();
         assert!(verification.valid, "{verification:?}");
         assert!(verification.checked_entries >= 5);
+    }
+
+    fn build_test_cert_pem(cn: &str, days_valid: i64) -> String {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = body.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len <= 0xFF {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.push((len >> 8) as u8);
+                out.push((len & 0xFF) as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for it in items {
+                b.extend_from_slice(it);
+            }
+            tlv(0x30, &b)
+        }
+        fn name(cn: &str) -> Vec<u8> {
+            let atv = seq(&[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, cn.as_bytes())]);
+            seq(&[tlv(0x31, &atv)])
+        }
+
+        let now = Utc::now();
+        let nb = (now - ChronoDuration::days(1))
+            .format("%Y%m%d%H%M%SZ")
+            .to_string();
+        let na = (now + ChronoDuration::days(days_valid))
+            .format("%Y%m%d%H%M%SZ")
+            .to_string();
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let alg = seq(&[tlv(0x06, &[0x2B, 0x65, 0x70])]);
+        let mut pk = vec![0x00u8];
+        pk.extend_from_slice(kp.public_key().as_ref());
+        let spki = seq(&[alg.clone(), tlv(0x03, &pk)]);
+        let san_gn = seq(&[tlv(0x82, cn.as_bytes())]);
+        let exts = tlv(
+            0xA3,
+            &seq(&[seq(&[tlv(0x06, &[0x55, 0x1D, 0x11]), tlv(0x04, &san_gn)])]),
+        );
+        let tbs = seq(&[
+            tlv(0xA0, &tlv(0x02, &[0x02])),
+            tlv(0x02, &[0x01]),
+            alg.clone(),
+            name("Acme Test CA"),
+            seq(&[tlv(0x18, nb.as_bytes()), tlv(0x18, na.as_bytes())]),
+            name(cn),
+            spki,
+            exts,
+        ]);
+        let sig = kp.sign(&tbs);
+        let mut sig_bits = vec![0x00u8];
+        sig_bits.extend_from_slice(sig.as_ref());
+        let der = seq(&[tbs, alg, tlv(0x03, &sig_bits)]);
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(der)
+        )
+    }
+
+    #[tokio::test]
+    async fn x509_secret_metadata_populated_and_cleared_on_rotation() {
+        let store = memory_store().await;
+        let actor = AuditActor::system("test");
+        let org = store
+            .create_org(
+                CreateOrgInput {
+                    slug: "acme".to_owned(),
+                    name: "Acme".to_owned(),
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let pem = build_test_cert_pem("edge.acme.test", 15);
+        let meta = store
+            .upsert_secret(
+                &org.id,
+                "edge-cert",
+                UpsertSecretInput {
+                    description: "TLS leaf".to_owned(),
+                    scope_type: SecretScopeType::Org,
+                    scope_id: org.id.clone(),
+                    delivery_mode: SecretDeliveryMode::Vault,
+                    value: Some(pem),
+                    env_var_name: None,
+                    metadata: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.metadata["x509"]["subject"], "CN=edge.acme.test");
+        assert_eq!(meta.metadata["x509"]["expiring_soon"], true);
+        assert_eq!(meta.metadata["x509"]["san"][0], "edge.acme.test");
+
+        let listed = store.list_secrets(&org.id).await.unwrap();
+        assert_eq!(listed[0].metadata["x509"]["subject"], "CN=edge.acme.test");
+
+        // Rotating to an opaque non-cert token must clear stale `x509` metadata.
+        let rotated = store
+            .upsert_secret(
+                &org.id,
+                "edge-cert",
+                UpsertSecretInput {
+                    description: "Rotated to token".to_owned(),
+                    scope_type: SecretScopeType::Org,
+                    scope_id: org.id.clone(),
+                    delivery_mode: SecretDeliveryMode::Vault,
+                    value: Some("opaque-token-value".to_owned()),
+                    env_var_name: None,
+                    metadata: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert!(rotated.metadata.get("x509").is_none());
+    }
+
+    #[tokio::test]
+    async fn import_toml_extract_secrets_preview_and_round_trip_equivalence() {
+        let store = memory_store().await;
+        let actor = AuditActor::system("test");
+        let boot = store
+            .initial_bootstrap(InitialBootstrapInput {
+                admin_email: "admin@acme.dev".to_owned(),
+                admin_name: "Alice".to_owned(),
+                admin_password: "correct-horse-battery".to_owned(),
+                org_slug: "acme".to_owned(),
+                org_name: "Acme".to_owned(),
+                cluster_slug: "prod".to_owned(),
+                cluster_name: "Prod".to_owned(),
+                environment: "production".to_owned(),
+                import_toml: None,
+                auto_publish: false,
+            })
+            .await
+            .unwrap();
+
+        let rich_toml = r#"[server]
+listen = "127.0.0.1:0"
+drain_timeout_ms = 5000
+
+[admin]
+enabled = false
+listen = "127.0.0.1:0"
+ui = false
+
+[state]
+backend = "memory"
+
+[telemetry]
+enabled = false
+backend = "otlp_http"
+service_name = "shunt-rt"
+
+[[plugins]]
+name = "request-id"
+
+[[plugins]]
+name = "bearer-auth"
+[plugins.config]
+tokens = ["inline-bearer-token-123"]
+
+[[upstreams]]
+name = "orders"
+endpoints = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
+
+[upstreams.health_check]
+kind = "http"
+path = "/healthz"
+method = "GET"
+expected_statuses = [200]
+interval_ms = 1000
+timeout_ms = 500
+
+[[route_groups]]
+id = "api_v2"
+hosts = ["api.acme.test"]
+path_prefix = "/v2"
+upstream = "orders"
+
+[[route_groups.plugins]]
+name = "header-rewrite"
+[route_groups.plugins.config]
+request_set = { "x-grp" = "v2" }
+
+[[routes]]
+id = "exact_health"
+path_exact = "/healthz"
+methods = ["GET"]
+upstream = "orders"
+
+[[routes]]
+id = "tpl_order"
+group = "api_v2"
+path_template = "/orders/{order_id}"
+methods = ["GET"]
+
+[[routes]]
+id = "regex_legacy"
+path_regex = "^/legacy/[0-9]+$"
+upstream = "orders"
+
+[[routes]]
+id = "prefix_catchall"
+path_prefix = "/public"
+upstream = "orders"
+"#;
+
+        // 1. preview_only = true must validate & report extracted secrets WITHOUT mutating DB.
+        let before_resources = store
+            .list_topology_resources(&boot.cluster.id, None)
+            .await
+            .unwrap();
+        let preview = store
+            .import_toml_with_options(
+                &boot.cluster.id,
+                ImportTomlInput {
+                    toml: rich_toml.to_owned(),
+                    extract_secrets: true,
+                    preview_only: true,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert!(
+            preview.validation.valid,
+            "{:?}",
+            preview.validation.diagnostics
+        );
+        assert_eq!(preview.extracted_secrets.len(), 1);
+        assert!(preview.extracted_secrets[0].created);
+        assert!(
+            preview.extracted_secrets[0]
+                .env_or_secret_ref
+                .starts_with("secret:")
+        );
+        assert!(
+            store
+                .list_secrets(&boot.organization.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_topology_resources(&boot.cluster.id, None)
+                .await
+                .unwrap()
+                .len(),
+            before_resources.len()
+        );
+
+        // 2. Apply import with extract_secrets = true -> stores Vault secret & rewrites draft.
+        let applied = store
+            .import_toml_with_options(
+                &boot.cluster.id,
+                ImportTomlInput {
+                    toml: rich_toml.to_owned(),
+                    extract_secrets: true,
+                    preview_only: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert!(applied.validation.valid);
+        assert!(
+            !applied
+                .validation
+                .compiled_toml
+                .contains("inline-bearer-token-123")
+        );
+        assert!(
+            applied
+                .validation
+                .compiled_toml
+                .contains(&applied.extracted_secrets[0].env_or_secret_ref)
+        );
+        assert_eq!(
+            store
+                .list_secrets(&boot.organization.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. Publish & deliver bundle -> delivery resolves Vault secret back to original plaintext.
+        let rev = store
+            .publish_revision(
+                &boot.cluster.id,
+                PublishRevisionInput {
+                    ring_selector: "*".to_owned(),
+                    notes: "roundtrip".to_owned(),
+                    strict: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        let bundle = store
+            .build_node_delivery_bundle(&boot.cluster.id, rev.revision)
+            .await
+            .unwrap();
+        assert!(bundle.compiled_toml.contains("inline-bearer-token-123"));
+
+        let orig_cfg: shunt_config::GatewayConfig = toml::from_str(rich_toml).unwrap();
+        let delivered_cfg: shunt_config::GatewayConfig =
+            toml::from_str(&bundle.compiled_toml).unwrap();
+        assert_eq!(orig_cfg.routes.len(), delivered_cfg.routes.len());
+        assert_eq!(orig_cfg.upstreams.len(), delivered_cfg.upstreams.len());
+        assert_eq!(
+            orig_cfg.route_groups.len(),
+            delivered_cfg.route_groups.len()
+        );
+        assert_eq!(
+            orig_cfg.routes.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            delivered_cfg
+                .routes
+                .iter()
+                .map(|r| &r.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            delivered_cfg.plugins[1].config["tokens"][0],
+            "inline-bearer-token-123"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_node_canary_vault_digest_drift_rollback_and_channel2_isolation() {
+        let store = memory_store().await;
+        let actor = AuditActor::system("test");
+        let boot = store
+            .initial_bootstrap(InitialBootstrapInput {
+                admin_email: "admin@acme.dev".to_owned(),
+                admin_name: "Alice".to_owned(),
+                admin_password: "correct-horse-battery".to_owned(),
+                org_slug: "acme".to_owned(),
+                org_name: "Acme".to_owned(),
+                cluster_slug: "prod".to_owned(),
+                cluster_name: "Prod".to_owned(),
+                environment: "production".to_owned(),
+                import_toml: None,
+                auto_publish: false,
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_secret(
+                &boot.organization.id,
+                "api-key",
+                UpsertSecretInput {
+                    description: "API Key".to_owned(),
+                    scope_type: SecretScopeType::Org,
+                    scope_id: boot.organization.id.clone(),
+                    delivery_mode: SecretDeliveryMode::Vault,
+                    value: Some("vault-resolved-secret-value".to_owned()),
+                    env_var_name: None,
+                    metadata: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::GlobalPlugin,
+                "hdr",
+                UpsertResourceInput {
+                    spec: json!({
+                        "name": "header-rewrite",
+                        "config": { "request_set": { "x-api-key": "secret:api-key" } }
+                    }),
+                    sort_order: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let rev1 = store
+            .publish_revision(
+                &boot.cluster.id,
+                PublishRevisionInput {
+                    ring_selector: "*".to_owned(),
+                    notes: "rev1 with vault secret".to_owned(),
+                    strict: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        let bundle1 = store
+            .build_node_delivery_bundle(&boot.cluster.id, rev1.revision)
+            .await
+            .unwrap();
+        assert_ne!(
+            rev1.digest, bundle1.digest,
+            "redacted revision digest must differ from Vault-resolved bundle digest"
+        );
+
+        // Enroll 1 canary node and 2 stable nodes via bootstrap token (default_labels: ring=stable).
+        let (canary_node, _, _) = store
+            .register_node_with_bootstrap_token(
+                &boot.bootstrap_token.plaintext_token,
+                "prod",
+                Some("canary-1".to_owned()),
+                "0.3.0".to_owned(),
+                BTreeMap::from([("ring".to_owned(), "canary".to_owned())]),
+            )
+            .await
+            .unwrap();
+        let (stable_1, _, _) = store
+            .register_node_with_bootstrap_token(
+                &boot.bootstrap_token.plaintext_token,
+                "prod",
+                Some("stable-1".to_owned()),
+                "0.3.0".to_owned(),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let (stable_2, _, _) = store
+            .register_node_with_bootstrap_token(
+                &boot.bootstrap_token.plaintext_token,
+                "prod",
+                Some("stable-2".to_owned()),
+                "0.3.0".to_owned(),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        // Empty-label heartbeats must NOT wipe bootstrap default_labels (`ring=stable`), and
+        // reporting the Vault-resolved bundle1.digest must derive NodeStatus::Synced!
+        for n in [&canary_node, &stable_1, &stable_2] {
+            store
+                .record_node_heartbeat(
+                    &n.id,
+                    "0.3.0",
+                    &BTreeMap::new(),
+                    1,
+                    &bundle1.digest,
+                    None,
+                    &BTreeMap::new(),
+                    &json!({}),
+                )
+                .await
+                .unwrap();
+        }
+        // Backdate cluster.updated_at & nodes.created_at by 120s (> 30s convergence window) to
+        // prove Vault-resolved digest prevents false `Drifted` status.
+        let old_ts = (Utc::now() - ChronoDuration::seconds(120)).to_rfc3339();
+        on_db!(&store.pool, |p| {
+            sqlx::query("UPDATE clusters SET updated_at = $1 WHERE id = $2")
+                .bind(&old_ts)
+                .bind(&boot.cluster.id)
+                .execute(p)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE nodes SET created_at = $1 WHERE cluster_id = $2")
+                .bind(&old_ts)
+                .bind(&boot.cluster.id)
+                .execute(p)
+                .await
+                .unwrap();
+        });
+
+        let nodes = store.list_cluster_nodes(&boot.cluster.id).await.unwrap();
+        assert_eq!(nodes.len(), 3);
+        for n in &nodes {
+            assert_eq!(
+                n.status,
+                NodeStatus::Synced,
+                "node {} should be Synced with Vault-resolved digest, got {:?}",
+                n.name,
+                n.status
+            );
+            if n.name.starts_with("stable") {
+                assert_eq!(n.labels.get("ring").map(String::as_str), Some("stable"));
+            }
+        }
+
+        // Publish Rev #2 targeting only `ring=canary`.
+        let rev2 = store
+            .publish_revision(
+                &boot.cluster.id,
+                PublishRevisionInput {
+                    ring_selector: "ring=canary".to_owned(),
+                    notes: "canary rev2".to_owned(),
+                    strict: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        let nodes = store.list_cluster_nodes(&boot.cluster.id).await.unwrap();
+        let c1 = nodes.iter().find(|n| n.name == "canary-1").unwrap();
+        let s1 = nodes.iter().find(|n| n.name == "stable-1").unwrap();
+        assert_eq!(c1.target_revision, Some(rev2.revision));
+        assert_eq!(c1.status, NodeStatus::Converging);
+        assert_eq!(s1.target_revision, Some(1));
+        assert_eq!(s1.status, NodeStatus::Synced);
+
+        // Reload error on stable-2 -> Drifted.
+        store
+            .record_node_heartbeat(
+                &stable_2.id,
+                "0.3.0",
+                &BTreeMap::new(),
+                1,
+                &bundle1.digest,
+                Some("bad TLS cert PEM"),
+                &BTreeMap::new(),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        let nodes = store.list_cluster_nodes(&boot.cluster.id).await.unwrap();
+        let s2 = nodes.iter().find(|n| n.name == "stable-2").unwrap();
+        assert_eq!(s2.status, NodeStatus::Drifted);
+        assert_eq!(s2.last_reload_error.as_deref(), Some("bad TLS cert PEM"));
+
+        // Seed Channel 2 entries & snapshot exact DB rows before promote/rollback.
+        store
+            .upsert_synced_state(
+                &boot.cluster.id,
+                "ai.virtual_keys",
+                "vk_prod",
+                json!({"enabled": true}),
+                &actor,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_synced_state(
+                &boot.cluster.id,
+                "mcp.kill_switch",
+                "tool:bash",
+                json!({"active": true}),
+                &actor,
+            )
+            .await
+            .unwrap();
+        let (ch2_events_before, ch2_state_before) = on_db!(&store.pool, |p| {
+            let evs: Vec<(i64, String, String, String, Option<String>)> = sqlx::query(
+                "SELECT seq, namespace, item_key, op, payload_json FROM control_events WHERE cluster_id = $1 ORDER BY seq ASC",
+            )
+            .bind(&boot.cluster.id)
+            .fetch_all(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get("seq"), r.get("namespace"), r.get("item_key"), r.get("op"), r.get("payload_json")))
+            .collect();
+            let st: Vec<(String, String, i64, String)> = sqlx::query(
+                "SELECT namespace, item_key, seq, payload_json FROM control_state_current WHERE cluster_id = $1 ORDER BY namespace, item_key",
+            )
+            .bind(&boot.cluster.id)
+            .fetch_all(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get("namespace"), r.get("item_key"), r.get("seq"), r.get("payload_json")))
+            .collect();
+            (evs, st)
+        });
+
+        // Promote Rev #2 to `*`, then rollback `*` to Rev #1.
+        let promoted = store
+            .rollback_or_promote_revision(&boot.cluster.id, 2, "*", "revision.promote", &actor)
+            .await
+            .unwrap();
+        assert_eq!(promoted.ring_assignments.get("*"), Some(&2));
+
+        let rolled_back = store
+            .rollback_or_promote_revision(&boot.cluster.id, 1, "*", "revision.rollback", &actor)
+            .await
+            .unwrap();
+        assert_eq!(
+            rolled_back.ring_assignments,
+            BTreeMap::from([("*".to_owned(), 1)])
+        );
+
+        let (ch2_events_after, ch2_state_after) = on_db!(&store.pool, |p| {
+            let evs: Vec<(i64, String, String, String, Option<String>)> = sqlx::query(
+                "SELECT seq, namespace, item_key, op, payload_json FROM control_events WHERE cluster_id = $1 ORDER BY seq ASC",
+            )
+            .bind(&boot.cluster.id)
+            .fetch_all(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get("seq"), r.get("namespace"), r.get("item_key"), r.get("op"), r.get("payload_json")))
+            .collect();
+            let st: Vec<(String, String, i64, String)> = sqlx::query(
+                "SELECT namespace, item_key, seq, payload_json FROM control_state_current WHERE cluster_id = $1 ORDER BY namespace, item_key",
+            )
+            .bind(&boot.cluster.id)
+            .fetch_all(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get("namespace"), r.get("item_key"), r.get("seq"), r.get("payload_json")))
+            .collect();
+            (evs, st)
+        });
+        assert_eq!(ch2_events_before, ch2_events_after);
+        assert_eq!(ch2_state_before, ch2_state_after);
+    }
+
+    #[tokio::test]
+    async fn routes_reorder_diff_and_simulate_work_end_to_end() {
+        let store = memory_store().await;
+        let actor = AuditActor::system("test");
+        let boot = store
+            .initial_bootstrap(InitialBootstrapInput {
+                admin_email: "admin@acme.dev".to_owned(),
+                admin_name: "Alice".to_owned(),
+                admin_password: "correct-horse-battery".to_owned(),
+                org_slug: "acme".to_owned(),
+                org_name: "Acme".to_owned(),
+                cluster_slug: "prod".to_owned(),
+                cluster_name: "Prod".to_owned(),
+                environment: "production".to_owned(),
+                import_toml: None,
+                auto_publish: true,
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Upstream,
+                "svc",
+                UpsertResourceInput {
+                    spec: json!({ "name": "svc", "endpoints": ["http://127.0.0.1:9000"] }),
+                    sort_order: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Route,
+                "broad_api",
+                UpsertResourceInput {
+                    spec: json!({ "id": "broad_api", "path_prefix": "/api", "upstream": "svc" }),
+                    sort_order: Some(0),
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Route,
+                "exact_health",
+                UpsertResourceInput {
+                    spec: json!({ "id": "exact_health", "path_exact": "/api/health", "upstream": "svc" }),
+                    sort_order: Some(1),
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let routes_before = store
+            .list_topology_resources(&boot.cluster.id, Some(TopologyResourceKind::Route))
+            .await
+            .unwrap();
+        let etag = compute_routes_collection_etag(&routes_before);
+
+        let stale = store
+            .reorder_routes(
+                &boot.cluster.id,
+                &["exact_health".to_owned(), "broad_api".to_owned()],
+                Some("\"stale\""),
+                &actor,
+            )
+            .await;
+        assert!(matches!(
+            stale,
+            Err(ConsoleError::PreconditionFailed { .. })
+        ));
+
+        let reordered = store
+            .reorder_routes(
+                &boot.cluster.id,
+                &["exact_health".to_owned(), "broad_api".to_owned()],
+                Some(&etag),
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reordered[0].slug, "exact_health");
+        assert_eq!(reordered[1].slug, "broad_api");
+
+        let sim = store
+            .simulate_cluster(
+                &boot.cluster.id,
+                SimulateClusterInput {
+                    target: "draft".to_owned(),
+                    method: "GET".to_owned(),
+                    host: None,
+                    path: "/api/health".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sim.matched_route_id.as_deref(), Some("exact_health"));
+        assert_eq!(sim.match_kind.as_deref(), Some("exact"));
+
+        let diff = store
+            .diff_topology(&boot.cluster.id, "draft", Some("1"))
+            .await
+            .unwrap();
+        assert_eq!(diff.revision, "draft");
+        assert_eq!(diff.against, "1");
+        assert!(diff.structured.summary.added >= 3);
+        assert!(diff.unified_toml_diff.contains("exact_health"));
+    }
+
+    #[test]
+    fn derive_node_status_handles_new_node_and_cluster_convergence_windows() {
+        let now = Utc::now();
+        let fresh = now.to_rfc3339();
+        let stale = (now - ChronoDuration::seconds(45)).to_rfc3339();
+        let empty = BTreeMap::new();
+
+        // Newly enrolled node (active_revision == 0) gets 30s node_age window even on older cluster.
+        assert_eq!(
+            derive_node_status(
+                &fresh,
+                &stale,
+                &fresh,
+                now,
+                0,
+                "",
+                Some(1),
+                Some("sha256:abc"),
+                None,
+                &empty,
+                &empty,
+            ),
+            NodeStatus::Converging
+        );
+
+        // Newly enrolled node past 30s node_age window on older cluster -> Drifted.
+        assert_eq!(
+            derive_node_status(
+                &fresh,
+                &stale,
+                &stale,
+                now,
+                0,
+                "",
+                Some(1),
+                Some("sha256:abc"),
+                None,
+                &empty,
+                &empty,
+            ),
+            NodeStatus::Drifted
+        );
+
+        // Node already running rev 1 while target is rev 2: Converging if cluster_age <= 30,
+        // Drifted once cluster_age > 30 even if node was created < 30s ago.
+        assert_eq!(
+            derive_node_status(
+                &fresh,
+                &fresh,
+                &fresh,
+                now,
+                1,
+                "sha256:old",
+                Some(2),
+                Some("sha256:new"),
+                None,
+                &empty,
+                &empty,
+            ),
+            NodeStatus::Converging
+        );
+        assert_eq!(
+            derive_node_status(
+                &fresh,
+                &stale,
+                &fresh,
+                now,
+                1,
+                "sha256:old",
+                Some(2),
+                Some("sha256:new"),
+                None,
+                &empty,
+                &empty,
+            ),
+            NodeStatus::Drifted
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_topology_minimal_draft_vs_published_revision_has_no_false_positives() {
+        let store = memory_store().await;
+        let actor = AuditActor::system("test");
+        let boot = store
+            .initial_bootstrap(InitialBootstrapInput {
+                admin_email: "admin@acme.dev".to_owned(),
+                admin_name: "Alice".to_owned(),
+                admin_password: "correct-horse-battery".to_owned(),
+                org_slug: "acme".to_owned(),
+                org_name: "Acme".to_owned(),
+                cluster_slug: "prod".to_owned(),
+                cluster_name: "Prod".to_owned(),
+                environment: "production".to_owned(),
+                import_toml: None,
+                auto_publish: false,
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Upstream,
+                "up1",
+                UpsertResourceInput {
+                    spec: json!({ "name": "up1", "endpoints": ["http://127.0.0.1:9000"] }),
+                    sort_order: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Route,
+                "r_min",
+                UpsertResourceInput {
+                    spec: json!({ "id": "r_min", "path_exact": "/min", "upstream": "up1" }),
+                    sort_order: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let rev1 = store
+            .publish_revision(
+                &boot.cluster.id,
+                PublishRevisionInput {
+                    ring_selector: "*".to_owned(),
+                    notes: "rev1".to_owned(),
+                    strict: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev1.revision, 1);
+
+        let unchanged = store
+            .diff_topology(&boot.cluster.id, "draft", Some("1"))
+            .await
+            .unwrap();
+        assert_eq!(unchanged.unified_toml_diff, "");
+        assert_eq!(unchanged.structured.summary.added, 0);
+        assert_eq!(unchanged.structured.summary.removed, 0);
+        assert_eq!(unchanged.structured.summary.modified, 0);
+        assert!(
+            unchanged.structured.changes.is_empty(),
+            "expected no structured changes when draft matches revision 1, got: {:?}",
+            unchanged.structured.changes
+        );
+
+        // Real edit on r_min must show accurate diff.
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Route,
+                "r_min",
+                UpsertResourceInput {
+                    spec: json!({ "id": "r_min", "path_exact": "/min-updated", "upstream": "up1" }),
+                    sort_order: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let changed = store
+            .diff_topology(&boot.cluster.id, "draft", Some("1"))
+            .await
+            .unwrap();
+        assert!(changed.unified_toml_diff.contains("/min-updated"));
+        assert_eq!(changed.structured.summary.added, 0);
+        assert_eq!(changed.structured.summary.removed, 0);
+        assert_eq!(changed.structured.summary.modified, 1);
+        assert_eq!(changed.structured.changes.len(), 1);
+        assert_eq!(changed.structured.changes[0].slug, "r_min");
+    }
+
+    #[tokio::test]
+    async fn validate_and_simulate_cluster_succeed_with_unresolved_jwt_auth_secrets() {
+        let store = memory_store().await;
+        let actor = AuditActor::system("test");
+        let boot = store
+            .initial_bootstrap(InitialBootstrapInput {
+                admin_email: "admin@acme.dev".to_owned(),
+                admin_name: "Alice".to_owned(),
+                admin_password: "correct-horse-battery".to_owned(),
+                org_slug: "acme".to_owned(),
+                org_name: "Acme".to_owned(),
+                cluster_slug: "prod".to_owned(),
+                cluster_name: "Prod".to_owned(),
+                environment: "production".to_owned(),
+                import_toml: None,
+                auto_publish: false,
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Upstream,
+                "up1",
+                UpsertResourceInput {
+                    spec: json!({ "name": "up1", "endpoints": ["http://127.0.0.1:9000"] }),
+                    sort_order: None,
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Route,
+                "pubkey_route",
+                UpsertResourceInput {
+                    spec: json!({
+                        "id": "pubkey_route",
+                        "path_exact": "/pubkey",
+                        "upstream": "up1",
+                        "plugins": [{
+                            "name": "jwt-auth",
+                            "config": {
+                                "keys": [{ "alg": "EdDSA", "public_key_pem": "secret:missing-pub-key" }]
+                            }
+                        }]
+                    }),
+                    sort_order: Some(0),
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::Route,
+                "jwks_route",
+                UpsertResourceInput {
+                    spec: json!({
+                        "id": "jwks_route",
+                        "path_exact": "/jwks",
+                        "upstream": "up1",
+                        "plugins": [{
+                            "name": "jwt-auth",
+                            "config": {
+                                "jwks_inline": "secret:missing-jwks"
+                            }
+                        }]
+                    }),
+                    sort_order: Some(1),
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let validation = store
+            .validate_cluster_draft(&boot.cluster.id)
+            .await
+            .unwrap();
+        assert!(
+            validation.valid,
+            "expected validate_cluster_draft to succeed with unresolved jwt-auth secrets, got: {:?}",
+            validation.diagnostics
+        );
+        assert_eq!(validation.errors, 0);
+
+        let sim_pubkey = store
+            .simulate_cluster(
+                &boot.cluster.id,
+                SimulateClusterInput {
+                    target: "draft".to_owned(),
+                    method: "GET".to_owned(),
+                    host: None,
+                    path: "/pubkey".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sim_pubkey.matched_route_id.as_deref(), Some("pubkey_route"));
+
+        let sim_jwks = store
+            .simulate_cluster(
+                &boot.cluster.id,
+                SimulateClusterInput {
+                    target: "draft".to_owned(),
+                    method: "GET".to_owned(),
+                    host: None,
+                    path: "/jwks".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sim_jwks.matched_route_id.as_deref(), Some("jwks_route"));
+    }
+
+    #[tokio::test]
+    async fn telemetry_delivery_digest_parity_rollback_and_sqlite_audit_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("console-tamper.db");
+        let db_url = format!("sqlite://{}", db_path.display());
+
+        let store = ConsoleStore::connect(ConsoleStoreConfig {
+            database_url: db_url.clone(),
+            master_key_encoded: None,
+        })
+        .await
+        .unwrap();
+        let boot = store
+            .initial_bootstrap(InitialBootstrapInput {
+                admin_email: "admin@acme.test".to_owned(),
+                admin_name: "Admin".to_owned(),
+                admin_password: "super-secret-password".to_owned(),
+                org_slug: "acme".to_owned(),
+                org_name: "Acme".to_owned(),
+                cluster_slug: "prod".to_owned(),
+                cluster_name: "Prod".to_owned(),
+                environment: "production".to_owned(),
+                import_toml: None,
+                auto_publish: true,
+            })
+            .await
+            .unwrap();
+        let actor = AuditActor::system("test");
+
+        // Attach otel-trace + publish rev 2
+        store
+            .upsert_topology_resource(
+                &boot.cluster.id,
+                TopologyResourceKind::GlobalPlugin,
+                "otel-trace",
+                UpsertResourceInput {
+                    spec: json!({
+                        "name": "otel-trace",
+                        "config": { "sample_rate": 1.0 }
+                    }),
+                    sort_order: Some(10),
+                },
+                None,
+                &actor,
+            )
+            .await
+            .unwrap();
+        let rev2 = store
+            .publish_revision(
+                &boot.cluster.id,
+                PublishRevisionInput {
+                    ring_selector: "*".to_owned(),
+                    notes: "enable otel-trace".to_owned(),
+                    strict: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+
+        let bundle2 = store
+            .build_node_delivery_bundle(&boot.cluster.id, rev2.revision)
+            .await
+            .unwrap();
+        let digest2 = store
+            .get_revision_delivery_digest(&boot.cluster.id, &boot.organization.id, rev2.revision)
+            .await
+            .unwrap();
+        assert_eq!(bundle2.digest, digest2);
+        let parsed_delivered: shunt_config::GatewayConfig =
+            toml::from_str(&bundle2.compiled_toml).unwrap();
+        assert!(parsed_delivered.telemetry.enabled);
+        assert_eq!(
+            parsed_delivered.telemetry.endpoint.as_deref(),
+            Some("/ingest/v1/traces")
+        );
+        assert_eq!(
+            parsed_delivered
+                .telemetry
+                .resource_attributes
+                .get("shunt.revision")
+                .map(String::as_str),
+            Some(rev2.revision.to_string().as_str())
+        );
+
+        // Publish rev 3 and write Channel 2 state, then rollback to rev 2
+        let state_before = store
+            .upsert_synced_state(
+                &boot.cluster.id,
+                "ai.virtual_keys",
+                "vk_1",
+                json!({ "id": "vk_1", "enabled": true }),
+                &actor,
+            )
+            .await
+            .unwrap();
+        let _rev3 = store
+            .publish_revision(
+                &boot.cluster.id,
+                PublishRevisionInput {
+                    ring_selector: "*".to_owned(),
+                    notes: "rev 3".to_owned(),
+                    strict: false,
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        let rolled = store
+            .rollback_or_promote_revision(
+                &boot.cluster.id,
+                rev2.revision,
+                "*",
+                "revision.rollback",
+                &actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rolled.ring_assignments.get("*"), Some(&rev2.revision));
+        let (head_seq, entries) = store
+            .get_namespace_full_sync(&boot.cluster.id, "ai.virtual_keys")
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(head_seq, state_before.seq);
+
+        let verify_ok = store.verify_admin_audit_chain().await.unwrap();
+        assert!(verify_ok.valid);
+        assert!(verify_ok.checked_entries >= 4);
+
+        // Tamper seq=2 directly in SQLite and verify detection
+        on_db!(&store.pool, |p| {
+            sqlx::query(
+                "UPDATE admin_audit_log SET diff_json = '{\"tampered\":true}' WHERE seq = 2",
+            )
+            .execute(p)
+            .await
+            .unwrap();
+        });
+        let verify_tampered = store.verify_admin_audit_chain().await.unwrap();
+        assert!(!verify_tampered.valid);
+        assert_eq!(verify_tampered.first_tampered_seq, Some(2));
     }
 }

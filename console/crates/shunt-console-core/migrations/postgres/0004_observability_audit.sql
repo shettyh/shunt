@@ -1,0 +1,210 @@
+-- shunt-console Observability, Trace Explorer, Security Audit & Rollups schema (PostgreSQL)
+
+CREATE TABLE IF NOT EXISTS trace_records (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    cluster_id          TEXT NOT NULL,
+    org_id              TEXT NOT NULL,
+    node_id             TEXT NOT NULL DEFAULT '',
+    trace_id            TEXT NOT NULL,
+    span_id             TEXT NOT NULL,
+    parent_span_id      TEXT NOT NULL DEFAULT '',
+    session_id          TEXT NOT NULL DEFAULT '',
+    request_id          TEXT NOT NULL DEFAULT '',
+    span_name           TEXT NOT NULL DEFAULT '',
+    span_kind           BIGINT NOT NULL DEFAULT 2,
+    ts                  TEXT NOT NULL,
+    ts_epoch            BIGINT NOT NULL,
+    start_time_ns       BIGINT NOT NULL DEFAULT 0,
+    end_time_ns         BIGINT NOT NULL DEFAULT 0,
+    pillar              TEXT NOT NULL DEFAULT 'http',
+    method              TEXT NOT NULL DEFAULT '',
+    path                TEXT NOT NULL DEFAULT '',
+    route_id            TEXT NOT NULL DEFAULT '',
+    upstream            TEXT NOT NULL DEFAULT '',
+    upstream_endpoint   TEXT NOT NULL DEFAULT '',
+    status_code         BIGINT NOT NULL DEFAULT 0,
+    duration_us         BIGINT NOT NULL DEFAULT 0,
+    ttfb_us             BIGINT,
+    ttft_ms             BIGINT,
+    key_id              TEXT NOT NULL DEFAULT '',
+    team_id             TEXT NOT NULL DEFAULT '',
+    model               TEXT NOT NULL DEFAULT '',
+    provider_id         TEXT NOT NULL DEFAULT '',
+    mcp_server          TEXT NOT NULL DEFAULT '',
+    mcp_tool            TEXT NOT NULL DEFAULT '',
+    mcp_method          TEXT NOT NULL DEFAULT '',
+    mcp_outcome         TEXT NOT NULL DEFAULT '',
+    guardrail_action    TEXT NOT NULL DEFAULT '',
+    guardrail_triggered BIGINT NOT NULL DEFAULT 0,
+    cache_status        TEXT NOT NULL DEFAULT '',
+    cost_nano_usd       BIGINT NOT NULL DEFAULT 0,
+    saved_cost_nano_usd BIGINT NOT NULL DEFAULT 0,
+    input_tokens        BIGINT NOT NULL DEFAULT 0,
+    output_tokens       BIGINT NOT NULL DEFAULT 0,
+    cached_tokens       BIGINT NOT NULL DEFAULT 0,
+    revision            TEXT NOT NULL DEFAULT '',
+    hook_mask           TEXT NOT NULL DEFAULT '',
+    hooks_json          TEXT NOT NULL DEFAULT '[]',
+    attributes_json     TEXT NOT NULL DEFAULT '{}',
+    events_json         TEXT NOT NULL DEFAULT '[]',
+    status_ok           BIGINT NOT NULL DEFAULT 1,
+    error_message       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_ts ON trace_records(cluster_id, ts_epoch DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_trace ON trace_records(cluster_id, trace_id, start_time_ns ASC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_session ON trace_records(cluster_id, session_id, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_pillar_ts ON trace_records(cluster_id, pillar, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_status_ts ON trace_records(cluster_id, status_code, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_key ON trace_records(cluster_id, key_id, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_model ON trace_records(cluster_id, model, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_mcp_tool ON trace_records(cluster_id, mcp_tool, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_cluster_guardrail ON trace_records(cluster_id, guardrail_triggered, guardrail_action, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_records_ts_id ON trace_records(ts_epoch ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS security_audit_events (
+    id                 TEXT PRIMARY KEY NOT NULL,
+    cluster_id         TEXT NOT NULL,
+    org_id             TEXT NOT NULL,
+    node_id            TEXT NOT NULL DEFAULT '',
+    ts                 TEXT NOT NULL,
+    ts_epoch           BIGINT NOT NULL,
+    source             TEXT NOT NULL DEFAULT '',
+    pillar             TEXT NOT NULL DEFAULT 'http',
+    category           TEXT NOT NULL,
+    severity           TEXT NOT NULL DEFAULT 'info',
+    action             TEXT NOT NULL DEFAULT '',
+    principal_id       TEXT NOT NULL DEFAULT '',
+    team_id            TEXT NOT NULL DEFAULT '',
+    key_id             TEXT NOT NULL DEFAULT '',
+    session_id         TEXT NOT NULL DEFAULT '',
+    trace_id           TEXT NOT NULL DEFAULT '',
+    request_id         TEXT NOT NULL DEFAULT '',
+    route_id           TEXT NOT NULL DEFAULT '',
+    model              TEXT NOT NULL DEFAULT '',
+    provider_id        TEXT NOT NULL DEFAULT '',
+    mcp_server         TEXT NOT NULL DEFAULT '',
+    mcp_tool           TEXT NOT NULL DEFAULT '',
+    status_code        BIGINT NOT NULL DEFAULT 0,
+    redactions_applied BIGINT NOT NULL DEFAULT 0,
+    reason_code        TEXT NOT NULL DEFAULT '',
+    detail             TEXT NOT NULL DEFAULT '',
+    metadata_json      TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_org_ts ON security_audit_events(org_id, ts_epoch DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_cluster_ts ON security_audit_events(cluster_id, ts_epoch DESC, category, severity);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_cluster_principal ON security_audit_events(cluster_id, principal_id, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_trace ON security_audit_events(trace_id);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_session ON security_audit_events(cluster_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_ts_id ON security_audit_events(ts_epoch ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS metrics_rollups_1m (
+    bucket_ts            TEXT NOT NULL DEFAULT '',
+    cluster_id           TEXT NOT NULL DEFAULT '',
+    org_id               TEXT NOT NULL DEFAULT '',
+    pillar               TEXT NOT NULL DEFAULT '',
+    route_id             TEXT NOT NULL DEFAULT '',
+    model                TEXT NOT NULL DEFAULT '',
+    provider_id          TEXT NOT NULL DEFAULT '',
+    mcp_server           TEXT NOT NULL DEFAULT '',
+    mcp_tool             TEXT NOT NULL DEFAULT '',
+    bucket_epoch         BIGINT NOT NULL DEFAULT 0,
+    request_count        BIGINT NOT NULL DEFAULT 0,
+    error_4xx_count      BIGINT NOT NULL DEFAULT 0,
+    error_5xx_count      BIGINT NOT NULL DEFAULT 0,
+    total_duration_us    BIGINT NOT NULL DEFAULT 0,
+    max_duration_us      BIGINT NOT NULL DEFAULT 0,
+    total_ttfb_us        BIGINT NOT NULL DEFAULT 0,
+    ttfb_count           BIGINT NOT NULL DEFAULT 0,
+    total_ttft_ms        BIGINT NOT NULL DEFAULT 0,
+    ttft_count           BIGINT NOT NULL DEFAULT 0,
+    input_tokens         BIGINT NOT NULL DEFAULT 0,
+    output_tokens        BIGINT NOT NULL DEFAULT 0,
+    cached_tokens        BIGINT NOT NULL DEFAULT 0,
+    cost_nano_usd        BIGINT NOT NULL DEFAULT 0,
+    saved_cost_nano_usd  BIGINT NOT NULL DEFAULT 0,
+    cache_hits           BIGINT NOT NULL DEFAULT 0,
+    failover_count       BIGINT NOT NULL DEFAULT 0,
+    guardrail_blocks     BIGINT NOT NULL DEFAULT 0,
+    guardrail_redactions BIGINT NOT NULL DEFAULT 0,
+    mcp_tool_calls       BIGINT NOT NULL DEFAULT 0,
+    mcp_tool_errors      BIGINT NOT NULL DEFAULT 0,
+    latency_hist_json    TEXT NOT NULL DEFAULT '[]',
+    ttft_hist_json       TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (bucket_ts, cluster_id, org_id, pillar, route_id, model, provider_id, mcp_server, mcp_tool)
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_1m_cluster_ts ON metrics_rollups_1m(cluster_id, bucket_epoch DESC, pillar);
+CREATE INDEX IF NOT EXISTS idx_metrics_1m_bucket_epoch ON metrics_rollups_1m(bucket_epoch ASC);
+
+CREATE TABLE IF NOT EXISTS metrics_rollups_1h (
+    bucket_ts            TEXT NOT NULL DEFAULT '',
+    cluster_id           TEXT NOT NULL DEFAULT '',
+    org_id               TEXT NOT NULL DEFAULT '',
+    pillar               TEXT NOT NULL DEFAULT '',
+    route_id             TEXT NOT NULL DEFAULT '',
+    model                TEXT NOT NULL DEFAULT '',
+    provider_id          TEXT NOT NULL DEFAULT '',
+    mcp_server           TEXT NOT NULL DEFAULT '',
+    mcp_tool             TEXT NOT NULL DEFAULT '',
+    bucket_epoch         BIGINT NOT NULL DEFAULT 0,
+    request_count        BIGINT NOT NULL DEFAULT 0,
+    error_4xx_count      BIGINT NOT NULL DEFAULT 0,
+    error_5xx_count      BIGINT NOT NULL DEFAULT 0,
+    total_duration_us    BIGINT NOT NULL DEFAULT 0,
+    max_duration_us      BIGINT NOT NULL DEFAULT 0,
+    total_ttfb_us        BIGINT NOT NULL DEFAULT 0,
+    ttfb_count           BIGINT NOT NULL DEFAULT 0,
+    total_ttft_ms        BIGINT NOT NULL DEFAULT 0,
+    ttft_count           BIGINT NOT NULL DEFAULT 0,
+    input_tokens         BIGINT NOT NULL DEFAULT 0,
+    output_tokens        BIGINT NOT NULL DEFAULT 0,
+    cached_tokens        BIGINT NOT NULL DEFAULT 0,
+    cost_nano_usd        BIGINT NOT NULL DEFAULT 0,
+    saved_cost_nano_usd  BIGINT NOT NULL DEFAULT 0,
+    cache_hits           BIGINT NOT NULL DEFAULT 0,
+    failover_count       BIGINT NOT NULL DEFAULT 0,
+    guardrail_blocks     BIGINT NOT NULL DEFAULT 0,
+    guardrail_redactions BIGINT NOT NULL DEFAULT 0,
+    mcp_tool_calls       BIGINT NOT NULL DEFAULT 0,
+    mcp_tool_errors      BIGINT NOT NULL DEFAULT 0,
+    latency_hist_json    TEXT NOT NULL DEFAULT '[]',
+    ttft_hist_json       TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (bucket_ts, cluster_id, org_id, pillar, route_id, model, provider_id, mcp_server, mcp_tool)
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_1h_cluster_ts ON metrics_rollups_1h(cluster_id, bucket_epoch DESC, pillar);
+
+CREATE TABLE IF NOT EXISTS metrics_rollups_1d (
+    bucket_ts            TEXT NOT NULL DEFAULT '',
+    cluster_id           TEXT NOT NULL DEFAULT '',
+    org_id               TEXT NOT NULL DEFAULT '',
+    pillar               TEXT NOT NULL DEFAULT '',
+    route_id             TEXT NOT NULL DEFAULT '',
+    model                TEXT NOT NULL DEFAULT '',
+    provider_id          TEXT NOT NULL DEFAULT '',
+    mcp_server           TEXT NOT NULL DEFAULT '',
+    mcp_tool             TEXT NOT NULL DEFAULT '',
+    bucket_epoch         BIGINT NOT NULL DEFAULT 0,
+    request_count        BIGINT NOT NULL DEFAULT 0,
+    error_4xx_count      BIGINT NOT NULL DEFAULT 0,
+    error_5xx_count      BIGINT NOT NULL DEFAULT 0,
+    total_duration_us    BIGINT NOT NULL DEFAULT 0,
+    max_duration_us      BIGINT NOT NULL DEFAULT 0,
+    total_ttfb_us        BIGINT NOT NULL DEFAULT 0,
+    ttfb_count           BIGINT NOT NULL DEFAULT 0,
+    total_ttft_ms        BIGINT NOT NULL DEFAULT 0,
+    ttft_count           BIGINT NOT NULL DEFAULT 0,
+    input_tokens         BIGINT NOT NULL DEFAULT 0,
+    output_tokens        BIGINT NOT NULL DEFAULT 0,
+    cached_tokens        BIGINT NOT NULL DEFAULT 0,
+    cost_nano_usd        BIGINT NOT NULL DEFAULT 0,
+    saved_cost_nano_usd  BIGINT NOT NULL DEFAULT 0,
+    cache_hits           BIGINT NOT NULL DEFAULT 0,
+    failover_count       BIGINT NOT NULL DEFAULT 0,
+    guardrail_blocks     BIGINT NOT NULL DEFAULT 0,
+    guardrail_redactions BIGINT NOT NULL DEFAULT 0,
+    mcp_tool_calls       BIGINT NOT NULL DEFAULT 0,
+    mcp_tool_errors      BIGINT NOT NULL DEFAULT 0,
+    latency_hist_json    TEXT NOT NULL DEFAULT '[]',
+    ttft_hist_json       TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (bucket_ts, cluster_id, org_id, pillar, route_id, model, provider_id, mcp_server, mcp_tool)
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_1d_cluster_ts ON metrics_rollups_1d(cluster_id, bucket_epoch DESC, pillar);

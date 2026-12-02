@@ -14,8 +14,9 @@ use shunt_plugin_sdk::{
 use tracing::warn;
 
 use crate::types::{
-    MCP_ERR_FORBIDDEN, MCP_ERR_UNAUTHORIZED, MCP_SESSION_HEADER, McpPrincipal, get_header_str,
-    jsonrpc_error_response, resolve_env_secret,
+    KillSwitchRule, MCP_ERR_FORBIDDEN, MCP_ERR_UNAUTHORIZED, MCP_SESSION_HEADER,
+    McpEarlyRejectMeta, McpPrincipal, compile_kill_switches, get_header_str,
+    jsonrpc_error_response, match_kill_switch, resolve_env_secret,
 };
 
 const DEFAULT_SESSION_BIND_TTL_SECS: u64 = 3_600;
@@ -79,6 +80,8 @@ struct McpPrincipalEntryConfig {
     allowed_tools: Vec<String>,
     #[serde(default)]
     denied_tools: Vec<String>,
+    #[serde(default)]
+    hidden_tools: Vec<String>,
     #[serde(default)]
     allowed_resources: Vec<String>,
     #[serde(default)]
@@ -166,6 +169,24 @@ impl Default for McpAuthConfig {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SyncedAgentAuth {
+    #[serde(default)]
+    hashes: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SyncedAgentRateLimits {
+    #[serde(default)]
+    rpm: Option<u64>,
+    #[serde(default, alias = "tools_call_rpm")]
+    tool_rpm: Option<u64>,
+    #[serde(default)]
+    max_calls_per_session: Option<u64>,
+    #[serde(default)]
+    max_parallel_calls: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SyncedMcpAgentPayload {
     #[serde(default)]
@@ -174,6 +195,8 @@ struct SyncedMcpAgentPayload {
     api_key: Option<String>,
     #[serde(default)]
     key_hashes: Vec<String>,
+    #[serde(default)]
+    auth: Option<SyncedAgentAuth>,
     #[serde(default)]
     team: Option<String>,
     #[serde(default)]
@@ -186,6 +209,8 @@ struct SyncedMcpAgentPayload {
     allowed_tools: Vec<String>,
     #[serde(default)]
     denied_tools: Vec<String>,
+    #[serde(default)]
+    hidden_tools: Vec<String>,
     #[serde(default)]
     allowed_resources: Vec<String>,
     #[serde(default)]
@@ -201,21 +226,15 @@ struct SyncedMcpAgentPayload {
     #[serde(default)]
     max_parallel_calls: Option<u64>,
     #[serde(default)]
+    rate_limits: Option<SyncedAgentRateLimits>,
+    #[serde(default)]
     metadata: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default)]
 struct SyncedMcpAuthIndex {
     keys: Vec<CompiledKey>,
-    by_id: HashMap<String, McpPrincipal>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct KillSwitchRule {
-    scope: String,
-    target: String,
-    #[serde(default)]
-    reason: Option<String>,
+    by_id: HashMap<String, (bool, McpPrincipal)>,
 }
 
 fn compile_synced_mcp_agents(snapshot: &SyncedTableSnapshot) -> SyncedMcpAuthIndex {
@@ -235,6 +254,24 @@ fn compile_synced_mcp_agents(snapshot: &SyncedTableSnapshot) -> SyncedMcpAuthInd
             .filter(|s| !s.is_empty())
             .unwrap_or(item_key.as_ref())
             .to_owned();
+        let rpm = entry
+            .rpm
+            .or_else(|| entry.rate_limits.as_ref().and_then(|r| r.rpm));
+        let tool_rpm = entry
+            .tool_rpm
+            .or_else(|| entry.rate_limits.as_ref().and_then(|r| r.tool_rpm));
+        let max_calls_per_session = entry.max_calls_per_session.or_else(|| {
+            entry
+                .rate_limits
+                .as_ref()
+                .and_then(|r| r.max_calls_per_session)
+        });
+        let max_parallel_calls = entry.max_parallel_calls.or_else(|| {
+            entry
+                .rate_limits
+                .as_ref()
+                .and_then(|r| r.max_parallel_calls)
+        });
         let principal = McpPrincipal {
             id: id.clone(),
             team: entry.team,
@@ -242,16 +279,21 @@ fn compile_synced_mcp_agents(snapshot: &SyncedTableSnapshot) -> SyncedMcpAuthInd
             allowed_servers: entry.allowed_servers,
             allowed_tools: entry.allowed_tools,
             denied_tools: entry.denied_tools,
+            hidden_tools: entry.hidden_tools,
             allowed_resources: entry.allowed_resources,
             allowed_prompts: entry.allowed_prompts,
             allowed_methods: entry.allowed_methods,
-            rpm: entry.rpm,
-            tool_rpm: entry.tool_rpm,
-            max_calls_per_session: entry.max_calls_per_session,
-            max_parallel_calls: entry.max_parallel_calls,
+            rpm,
+            tool_rpm,
+            max_calls_per_session,
+            max_parallel_calls,
             metadata: entry.metadata,
         };
-        for raw in &entry.key_hashes {
+        for raw in entry
+            .key_hashes
+            .iter()
+            .chain(entry.auth.iter().flat_map(|a| a.hashes.iter()))
+        {
             if let Ok(hash) = compile_key_hash(raw) {
                 index.keys.push(CompiledKey {
                     hash,
@@ -269,27 +311,9 @@ fn compile_synced_mcp_agents(snapshot: &SyncedTableSnapshot) -> SyncedMcpAuthInd
                 principal: principal.clone(),
             });
         }
-        if entry.enabled {
-            index.by_id.insert(id, principal);
-        }
+        index.by_id.insert(id, (entry.enabled, principal));
     }
     index
-}
-
-fn compile_kill_switches(snapshot: &SyncedTableSnapshot) -> Vec<KillSwitchRule> {
-    let mut rules = Vec::with_capacity(snapshot.len());
-    for (item_key, raw_val) in snapshot.iter() {
-        match serde_json::from_value::<KillSwitchRule>((**raw_val).clone()) {
-            Ok(rule) if !rule.scope.trim().is_empty() && !rule.target.trim().is_empty() => {
-                rules.push(rule);
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(key = %item_key, error = %err, "ignoring malformed synced mcp.kill_switch entry");
-            }
-        }
-    }
-    rules
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +479,7 @@ impl PluginFactory for McpAuthFactory {
                 allowed_servers: entry.allowed_servers,
                 allowed_tools: entry.allowed_tools,
                 denied_tools: entry.denied_tools,
+                hidden_tools: entry.hidden_tools,
                 allowed_resources: entry.allowed_resources,
                 allowed_prompts: entry.allowed_prompts,
                 allowed_methods: entry.allowed_methods,
@@ -486,9 +511,7 @@ impl PluginFactory for McpAuthFactory {
                 });
             }
 
-            if entry.enabled {
-                by_id.insert(entry.id, principal);
-            }
+            by_id.insert(entry.id, (entry.enabled, principal));
         }
 
         let oauth_metadata = match cfg.oauth_protected_resource {
@@ -592,16 +615,68 @@ pub struct McpAuthPlugin {
     max_session_bindings: usize,
     oauth_metadata: Option<CompiledOAuthMetadata>,
     keys: Vec<CompiledKey>,
-    by_id: HashMap<String, McpPrincipal>,
+    by_id: HashMap<String, (bool, McpPrincipal)>,
     synced_index: Option<Arc<ArcSwap<SyncedMcpAuthIndex>>>,
     kill_switches: Option<Arc<ArcSwap<Vec<KillSwitchRule>>>>,
     bindings: Arc<McpSessionBindingTable>,
     clock: Arc<dyn Clock>,
 }
 
+fn strip_bearer_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 7
+        && bytes[..6].eq_ignore_ascii_case(b"bearer")
+        && bytes[6].is_ascii_whitespace()
+    {
+        Some(trimmed[7..].trim())
+    } else {
+        None
+    }
+}
+
+fn is_bearer_header_value(val: &HeaderValue) -> bool {
+    val.to_str().ok().is_some_and(|s| {
+        let trimmed = s.trim_start();
+        let bytes = trimmed.as_bytes();
+        bytes.eq_ignore_ascii_case(b"bearer")
+            || (bytes.len() >= 7
+                && bytes[..6].eq_ignore_ascii_case(b"bearer")
+                && bytes[6].is_ascii_whitespace())
+    })
+}
+
 impl McpAuthPlugin {
+    fn strip_credential_headers(&self, req: &mut RequestHead) {
+        if !self.strip_key_header {
+            return;
+        }
+        if let Some(ref custom) = self.custom_header {
+            req.headers.remove(custom);
+        }
+        if self.accept_x_mcp_api_key {
+            req.headers.remove("x-mcp-api-key");
+        }
+        if self.accept_bearer {
+            let all_auth: Vec<HeaderValue> = req
+                .headers
+                .get_all(header::AUTHORIZATION)
+                .iter()
+                .cloned()
+                .collect();
+            if all_auth.iter().any(is_bearer_header_value) {
+                req.headers.remove(header::AUTHORIZATION);
+                for val in all_auth {
+                    if !is_bearer_header_value(&val) {
+                        req.headers.append(header::AUTHORIZATION, val);
+                    }
+                }
+            }
+        }
+    }
+
     fn extract_api_key(&self, req: &mut RequestHead) -> Option<String> {
-        if let Some(ref custom) = self.custom_header
+        let extracted = if let Some(ref custom) = self.custom_header
             && let Some(val) = req
                 .headers
                 .get(custom)
@@ -610,13 +685,8 @@ impl McpAuthPlugin {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         {
-            if self.strip_key_header {
-                req.headers.remove(custom);
-            }
-            return Some(val);
-        }
-
-        if self.accept_x_mcp_api_key
+            Some(val)
+        } else if self.accept_x_mcp_api_key
             && let Some(val) = req
                 .headers
                 .get("x-mcp-api-key")
@@ -625,31 +695,25 @@ impl McpAuthPlugin {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         {
-            if self.strip_key_header {
-                req.headers.remove("x-mcp-api-key");
-            }
-            return Some(val);
-        }
-
-        if self.accept_bearer
-            && let Some(auth) = req
+            Some(val)
+        } else if self.accept_bearer
+            && let Some(token) = req
                 .headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-            && let Some(token) = auth
-                .strip_prefix("Bearer ")
-                .or_else(|| auth.strip_prefix("bearer "))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .get_all(header::AUTHORIZATION)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|auth| strip_bearer_prefix(auth).filter(|s| !s.is_empty()))
                 .map(str::to_owned)
         {
-            if self.strip_key_header {
-                req.headers.remove(header::AUTHORIZATION);
-            }
-            return Some(token);
-        }
+            Some(token)
+        } else {
+            None
+        };
 
-        None
+        if extracted.is_some() {
+            self.strip_credential_headers(req);
+        }
+        extracted
     }
 
     fn verify_key(&self, presented: &str) -> Option<(bool, McpPrincipal)> {
@@ -671,7 +735,7 @@ impl McpAuthPlugin {
         matched
     }
 
-    fn lookup_by_id(&self, subject: &str) -> Option<McpPrincipal> {
+    fn lookup_by_id(&self, subject: &str) -> Option<(bool, McpPrincipal)> {
         if let Some(ref synced) = self.synced_index
             && let Some(policy) = synced.load().by_id.get(subject)
         {
@@ -680,24 +744,24 @@ impl McpAuthPlugin {
         self.by_id.get(subject).cloned()
     }
 
-    fn check_kill_switch(&self, principal_id: &str, session_id: Option<&str>) -> Option<String> {
+    fn check_kill_switch(
+        &self,
+        principal_id: &str,
+        session_id: Option<&str>,
+    ) -> Option<KillSwitchRule> {
         let ks = self.kill_switches.as_ref()?;
         let rules = ks.load();
-        for rule in rules.iter() {
-            let hit = match rule.scope.as_str() {
-                "principal" => rule.target == "*" || rule.target == principal_id,
-                "session" => session_id.is_some_and(|sid| rule.target == "*" || rule.target == sid),
-                _ => false,
-            };
-            if hit {
-                return Some(
-                    rule.reason
-                        .clone()
-                        .unwrap_or_else(|| "blocked by security kill-switch".to_owned()),
-                );
-            }
-        }
-        None
+        let now_unix = self.clock.unix_timestamp_secs();
+        match_kill_switch(
+            &rules,
+            now_unix,
+            Some(principal_id),
+            session_id,
+            None,
+            None,
+            None,
+        )
+        .cloned()
     }
 
     fn unauthorized(&self, msg: &str) -> BufferedResponse {
@@ -750,6 +814,9 @@ impl HttpPlugin for McpAuthPlugin {
             )));
         }
 
+        let incoming_session = get_header_str(&req.headers, MCP_SESSION_HEADER).map(str::to_owned);
+        let http_method = req.method.as_str().to_owned();
+
         // 2. Authenticate via trusted identity header (from jwt-auth / mtls-auth) OR virtual API key
         let principal = if let Some(ref id_hdr) = self.identity_header
             && let Some(subject) = req
@@ -759,16 +826,40 @@ impl HttpPlugin for McpAuthPlugin {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            if let Some(policy) = self.lookup_by_id(subject) {
-                policy
-            } else if self.allow_unlisted_identities {
-                McpPrincipal {
+            let policy = match self.lookup_by_id(subject) {
+                Some((true, policy)) => policy,
+                Some((false, policy)) => {
+                    let detail =
+                        format!("authenticated identity `{subject}` is disabled for MCP access");
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_auth",
+                        reason_code: "identity_disabled",
+                        detail: detail.clone(),
+                        method: http_method,
+                        server: "-".to_owned(),
+                        tool_name: None,
+                        principal_id: Some(policy.id),
+                        team: policy.team,
+                        session_id: incoming_session,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
+                    return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
+                        StatusCode::FORBIDDEN,
+                        None,
+                        MCP_ERR_FORBIDDEN,
+                        detail,
+                        None,
+                    )));
+                }
+                None if self.allow_unlisted_identities => McpPrincipal {
                     id: subject.to_owned(),
                     team: None,
                     agent_id: None,
                     allowed_servers: Vec::new(),
                     allowed_tools: Vec::new(),
                     denied_tools: Vec::new(),
+                    hidden_tools: Vec::new(),
                     allowed_resources: Vec::new(),
                     allowed_prompts: Vec::new(),
                     allowed_methods: Vec::new(),
@@ -777,56 +868,131 @@ impl HttpPlugin for McpAuthPlugin {
                     max_calls_per_session: None,
                     max_parallel_calls: None,
                     metadata: BTreeMap::new(),
-                }
-            } else {
-                return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
-                    StatusCode::FORBIDDEN,
-                    None,
-                    MCP_ERR_FORBIDDEN,
-                    format!("authenticated identity `{subject}` is not authorized for MCP access"),
-                    None,
-                )));
-            }
-        } else {
-            let Some(presented) = self.extract_api_key(req) else {
-                return HookResult::Ready(Flow::Respond(
-                    self.unauthorized("missing MCP authentication credentials"),
-                ));
-            };
-            match self.verify_key(&presented) {
-                Some((true, p)) => p,
-                Some((false, _)) => {
+                },
+                None => {
+                    let detail = format!(
+                        "authenticated identity `{subject}` is not authorized for MCP access"
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_auth",
+                        reason_code: "identity_unlisted",
+                        detail: detail.clone(),
+                        method: http_method,
+                        server: "-".to_owned(),
+                        tool_name: None,
+                        principal_id: Some(subject.to_owned()),
+                        team: None,
+                        session_id: incoming_session,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         None,
                         MCP_ERR_FORBIDDEN,
-                        "MCP virtual key is disabled",
+                        detail,
+                        None,
+                    )));
+                }
+            };
+            self.strip_credential_headers(req);
+            policy
+        } else {
+            let Some(presented) = self.extract_api_key(req) else {
+                let detail = "missing MCP authentication credentials";
+                ctx.insert_ext(McpEarlyRejectMeta {
+                    category: "mcp_auth",
+                    reason_code: "missing_credentials",
+                    detail: detail.to_owned(),
+                    method: http_method,
+                    server: "-".to_owned(),
+                    tool_name: None,
+                    principal_id: None,
+                    team: None,
+                    session_id: incoming_session,
+                    kill_switch_scope: None,
+                    kill_switch_rule_id: None,
+                });
+                return HookResult::Ready(Flow::Respond(self.unauthorized(detail)));
+            };
+            match self.verify_key(&presented) {
+                Some((true, p)) => p,
+                Some((false, p)) => {
+                    let detail = "MCP virtual key is disabled";
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_auth",
+                        reason_code: "virtual_key_disabled",
+                        detail: detail.to_owned(),
+                        method: http_method,
+                        server: "-".to_owned(),
+                        tool_name: None,
+                        principal_id: Some(p.id),
+                        team: p.team,
+                        session_id: incoming_session,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
+                    return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
+                        StatusCode::FORBIDDEN,
+                        None,
+                        MCP_ERR_FORBIDDEN,
+                        detail,
                         None,
                     )));
                 }
                 None => {
-                    return HookResult::Ready(Flow::Respond(
-                        self.unauthorized("invalid MCP authentication credentials"),
-                    ));
+                    let detail = "invalid MCP authentication credentials";
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_auth",
+                        reason_code: "invalid_credentials",
+                        detail: detail.to_owned(),
+                        method: http_method,
+                        server: "-".to_owned(),
+                        tool_name: None,
+                        principal_id: None,
+                        team: None,
+                        session_id: incoming_session,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
+                    return HookResult::Ready(Flow::Respond(self.unauthorized(detail)));
                 }
             }
         };
 
         // 2b. Check instant Channel 2 kill-switch rules for principal or session
-        let incoming_session = get_header_str(&req.headers, MCP_SESSION_HEADER);
-        if let Some(reason) = self.check_kill_switch(&principal.id, incoming_session) {
+        if let Some(rule) = self.check_kill_switch(&principal.id, incoming_session.as_deref()) {
+            let reason = rule
+                .reason
+                .clone()
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| "blocked by security kill-switch".to_owned());
+            let detail = format!("MCP access halted by kill-switch: {reason}");
+            ctx.insert_ext(McpEarlyRejectMeta {
+                category: "mcp.kill_switch",
+                reason_code: "kill_switch",
+                detail: detail.clone(),
+                method: http_method,
+                server: "-".to_owned(),
+                tool_name: None,
+                principal_id: Some(principal.id.clone()),
+                team: principal.team.clone(),
+                session_id: incoming_session,
+                kill_switch_scope: Some(rule.scope),
+                kill_switch_rule_id: rule.id,
+            });
             return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                 StatusCode::FORBIDDEN,
                 None,
                 MCP_ERR_FORBIDDEN,
-                format!("MCP access halted by kill-switch: {reason}"),
+                detail,
                 None,
             )));
         }
 
         // 3. Enforce session-to-principal binding on incoming `Mcp-Session-Id`
         if self.bind_session_to_principal
-            && let Some(session_id) = get_header_str(&req.headers, MCP_SESSION_HEADER)
+            && let Some(session_id) = incoming_session.as_deref()
         {
             let now = self.clock.now();
             if req.method == Method::DELETE {
@@ -838,11 +1004,25 @@ impl HttpPlugin for McpAuthPlugin {
                     self.max_session_bindings,
                 );
                 if !allowed {
+                    let detail = "Mcp-Session-Id belongs to a different authenticated principal";
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_auth",
+                        reason_code: "session_hijack",
+                        detail: detail.to_owned(),
+                        method: http_method,
+                        server: "-".to_owned(),
+                        tool_name: None,
+                        principal_id: Some(principal.id.clone()),
+                        team: principal.team.clone(),
+                        session_id: Some(session_id.to_owned()),
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         None,
                         MCP_ERR_FORBIDDEN,
-                        "Mcp-Session-Id belongs to a different authenticated principal",
+                        detail,
                         None,
                     )));
                 }
@@ -854,11 +1034,25 @@ impl HttpPlugin for McpAuthPlugin {
                 self.session_bind_ttl,
                 self.max_session_bindings,
             ) {
+                let detail = "Mcp-Session-Id belongs to a different authenticated principal";
+                ctx.insert_ext(McpEarlyRejectMeta {
+                    category: "mcp_auth",
+                    reason_code: "session_hijack",
+                    detail: detail.to_owned(),
+                    method: http_method,
+                    server: "-".to_owned(),
+                    tool_name: None,
+                    principal_id: Some(principal.id.clone()),
+                    team: principal.team.clone(),
+                    session_id: Some(session_id.to_owned()),
+                    kill_switch_scope: None,
+                    kill_switch_rule_id: None,
+                });
                 return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                     StatusCode::FORBIDDEN,
                     None,
                     MCP_ERR_FORBIDDEN,
-                    "Mcp-Session-Id belongs to a different authenticated principal",
+                    detail,
                     None,
                 )));
             }
@@ -1045,5 +1239,286 @@ mod tests {
             plugin.on_request_headers(&mut rctx, &mut req),
             HookResult::Ready(Flow::Continue)
         ));
+    }
+
+    #[test]
+    fn synced_nested_payload_hidden_tools_disabled_identity_and_session_ks_expiry() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = shunt_plugin_sdk::ManualClock::shared();
+        let base_unix = crate::types::parse_rfc3339_utc_secs("2026-12-01T10:00:00Z").unwrap();
+        clock.set_unix_timestamp_secs(base_unix);
+
+        let ctx = BuildContext::new("mcp-gateway", state, touched)
+            .with_synced_tables(Some(Arc::clone(&synced)))
+            .with_clock(clock.clone());
+        let cfg = PluginConfig::new(json!({
+            "sync_namespace": "mcp.agent_acls",
+            "kill_switch_namespace": "mcp.kill_switch",
+            "identity_header": "x-trusted-sub",
+            "allow_unlisted_identities": true
+        }));
+        let plugin = McpAuthFactory.build(&cfg, &ctx).unwrap();
+
+        let agents = synced.get_or_create("mcp.agent_acls");
+        let kill = synced.get_or_create("mcp.kill_switch");
+        let token = "sk-nested-agent-1";
+
+        agents.apply_delta(
+            1,
+            "nested-bot",
+            SyncedDeltaOp::Upsert(json!({
+                "enabled": true,
+                "auth": { "kind": "api_key_sha256", "hashes": [sha256_prefixed(token)] },
+                "allowed_tools": ["github__*"],
+                "hidden_tools": ["github__secret_*"],
+                "rate_limits": {
+                    "rpm": 120,
+                    "tools_call_rpm": 45,
+                    "max_calls_per_session": 200,
+                    "max_parallel_calls": 4
+                }
+            })),
+        );
+        agents.apply_delta(
+            2,
+            "disabled-bot",
+            SyncedDeltaOp::Upsert(json!({
+                "enabled": false,
+                "allowed_tools": ["*"]
+            })),
+        );
+
+        let mut rctx = test_ctx(10);
+        let mut req = mcp_req(token);
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx, &mut req),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let p = rctx.get_ext::<McpPrincipal>().unwrap();
+        assert_eq!(p.hidden_tools, vec!["github__secret_*"]);
+        assert_eq!(p.rpm, Some(120));
+        assert_eq!(p.tool_rpm, Some(45));
+        assert_eq!(p.max_calls_per_session, Some(200));
+        assert_eq!(p.max_parallel_calls, Some(4));
+
+        // Disabled identity must be rejected even when allow_unlisted_identities = true
+        let mut rctx_dis = test_ctx(11);
+        let mut req_dis = RequestHead {
+            method: Method::POST,
+            uri: Uri::from_static("/mcp"),
+            version: Version::HTTP_11,
+            headers: {
+                let mut h = HeaderMap::new();
+                h.insert("x-trusted-sub", HeaderValue::from_static("disabled-bot"));
+                h
+            },
+        };
+        match plugin.on_request_headers(&mut rctx_dis, &mut req_dis) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+            }
+            _ => panic!("expected 403 for disabled identity"),
+        }
+
+        // Session-scoped kill-switch expiring in 5s
+        kill.apply_delta(
+            1,
+            "ks_sess",
+            SyncedDeltaOp::Upsert(json!({
+                "scope": "session",
+                "target": "sess-bad-*",
+                "expires_at": "2026-12-01T10:00:05Z"
+            })),
+        );
+
+        let mut rctx_s1 = test_ctx(12);
+        let mut req_s1 = mcp_req(token);
+        req_s1
+            .headers
+            .insert(MCP_SESSION_HEADER, HeaderValue::from_static("sess-bad-42"));
+        match plugin.on_request_headers(&mut rctx_s1, &mut req_s1) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::FORBIDDEN);
+            }
+            _ => panic!("expected 403 for active session kill-switch"),
+        }
+
+        // Advance clock past 5s -> kill-switch auto-expires
+        clock.advance(Duration::from_secs(5));
+        let mut rctx_s2 = test_ctx(13);
+        let mut req_s2 = mcp_req(token);
+        req_s2
+            .headers
+            .insert(MCP_SESSION_HEADER, HeaderValue::from_static("sess-bad-42"));
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx_s2, &mut req_s2),
+            HookResult::Ready(Flow::Continue)
+        ));
+    }
+
+    #[test]
+    fn strip_key_header_removes_both_x_mcp_api_key_and_bearer() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let ctx = BuildContext::new("mcp-gateway", state, touched);
+        let cfg = PluginConfig::new(json!({
+            "strip_key_header": true,
+            "keys": [{ "id": "agent-1", "api_key": "sk-agent-strip-test", "allowed_tools": ["*"] }]
+        }));
+        let plugin = McpAuthFactory.build(&cfg, &ctx).unwrap();
+
+        let mut rctx = test_ctx(14);
+        let mut req = mcp_req("sk-agent-strip-test");
+        req.headers.insert(
+            "x-mcp-api-key",
+            HeaderValue::from_static("sk-agent-strip-test"),
+        );
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx, &mut req),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(!req.headers.contains_key(header::AUTHORIZATION));
+        assert!(!req.headers.contains_key("x-mcp-api-key"));
+    }
+
+    #[test]
+    fn strip_key_header_removes_case_folded_bearer_and_preserves_basic_across_multi_headers() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let ctx = BuildContext::new("mcp-gateway", state, touched);
+        let cfg = PluginConfig::new(json!({
+            "strip_key_header": true,
+            "custom_header": "x-custom-mcp-key",
+            "keys": [{ "id": "agent-1", "api_key": "sk-agent-strip-test", "allowed_tools": ["*"] }]
+        }));
+        let plugin = McpAuthFactory.build(&cfg, &ctx).unwrap();
+
+        // Case-folded `Authorization: BEARER ...` alongside `x-mcp-api-key`
+        let mut rctx1 = test_ctx(15);
+        let mut req1 = RequestHead {
+            method: Method::POST,
+            uri: Uri::from_static("/mcp"),
+            version: Version::HTTP_11,
+            headers: {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    "x-mcp-api-key",
+                    HeaderValue::from_static("sk-agent-strip-test"),
+                );
+                h.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("BEARER sk-mcp-probe-secret"),
+                );
+                h
+            },
+        };
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx1, &mut req1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(!req1.headers.contains_key(header::AUTHORIZATION));
+        assert!(!req1.headers.contains_key("x-mcp-api-key"));
+
+        // Multiple `Authorization` headers (`Basic` + `Bearer` + `bEaReR`) -> strip all Bearer, keep Basic
+        let mut rctx2 = test_ctx(16);
+        let mut req2 = RequestHead {
+            method: Method::POST,
+            uri: Uri::from_static("/mcp"),
+            version: Version::HTTP_11,
+            headers: {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    "x-mcp-api-key",
+                    HeaderValue::from_static("sk-agent-strip-test"),
+                );
+                h.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+                );
+                h.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Bearer sk-mcp-probe-secret"),
+                );
+                h.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("bEaReR sk-mcp-probe-secret-2"),
+                );
+                h.insert(
+                    "x-custom-mcp-key",
+                    HeaderValue::from_static("sk-agent-strip-test"),
+                );
+                h
+            },
+        };
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx2, &mut req2),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(!req2.headers.contains_key("x-mcp-api-key"));
+        assert!(!req2.headers.contains_key("x-custom-mcp-key"));
+        let remaining_auth: Vec<&str> = req2
+            .headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(remaining_auth, vec!["Basic dXNlcjpwYXNz"]);
+    }
+
+    #[test]
+    fn strip_key_header_also_strips_credentials_on_identity_header_auth() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let ctx = BuildContext::new("mcp-gateway", state, touched);
+        let cfg = PluginConfig::new(json!({
+            "strip_key_header": true,
+            "identity_header": "x-trusted-sub",
+            "custom_header": "x-custom-mcp-key",
+            "allow_unlisted_identities": true
+        }));
+        let plugin = McpAuthFactory.build(&cfg, &ctx).unwrap();
+
+        let mut rctx = test_ctx(17);
+        let mut req = RequestHead {
+            method: Method::POST,
+            uri: Uri::from_static("/mcp"),
+            version: Version::HTTP_11,
+            headers: {
+                let mut h = HeaderMap::new();
+                h.insert("x-trusted-sub", HeaderValue::from_static("alice"));
+                h.insert("x-mcp-api-key", HeaderValue::from_static("stale-key"));
+                h.insert("x-custom-mcp-key", HeaderValue::from_static("stale-custom"));
+                h.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+                );
+                h.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("BEARER stale-bearer"),
+                );
+                h
+            },
+        };
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx, &mut req),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert_eq!(
+            req.headers
+                .get("x-trusted-sub")
+                .and_then(|v| v.to_str().ok()),
+            Some("alice")
+        );
+        assert!(!req.headers.contains_key("x-mcp-api-key"));
+        assert!(!req.headers.contains_key("x-custom-mcp-key"));
+        let remaining_auth: Vec<&str> = req
+            .headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(remaining_auth, vec!["Basic dXNlcjpwYXNz"]);
     }
 }

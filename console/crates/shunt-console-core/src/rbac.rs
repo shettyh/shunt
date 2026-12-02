@@ -80,6 +80,7 @@ pub enum Permission {
     SecretsRead,
     SecretsWrite,
     AuditRead,
+    PlaygroundRun,
 }
 
 /// A single role assignment attached to a user or API token.
@@ -91,6 +92,8 @@ pub struct RoleBinding {
     pub org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
     pub role: Role,
     pub created_at: String,
 }
@@ -116,6 +119,7 @@ pub fn role_allows(role: Role, perm: Permission) -> bool {
                 | Permission::SecretsRead
                 | Permission::SecretsWrite
                 | Permission::AuditRead
+                | Permission::PlaygroundRun
         ),
         Role::ClusterOperator => matches!(
             perm,
@@ -131,6 +135,7 @@ pub fn role_allows(role: Role, perm: Permission) -> bool {
                 | Permission::SecretsRead
                 | Permission::SecretsWrite
                 | Permission::AuditRead
+                | Permission::PlaygroundRun
         ),
         Role::TeamLead => matches!(
             perm,
@@ -140,6 +145,7 @@ pub fn role_allows(role: Role, perm: Permission) -> bool {
                 | Permission::SyncedStateRead
                 | Permission::SyncedStateWrite
                 | Permission::SecretsRead
+                | Permission::PlaygroundRun
         ),
         Role::Developer => matches!(
             perm,
@@ -147,6 +153,7 @@ pub fn role_allows(role: Role, perm: Permission) -> bool {
                 | Permission::ClusterRead
                 | Permission::TopologyRead
                 | Permission::SyncedStateRead
+                | Permission::PlaygroundRun
         ),
         Role::Auditor => matches!(
             perm,
@@ -206,6 +213,7 @@ mod tests {
             user_id: "u_1".to_owned(),
             org_id: org_id.map(ToOwned::to_owned),
             cluster_id: cluster_id.map(ToOwned::to_owned),
+            team_id: None,
             role,
             created_at: String::new(),
         }

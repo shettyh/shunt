@@ -49,8 +49,8 @@ export function PageHeader({
   return (
     <div style={{ borderBottom: '1px solid var(--border-row)' }}>
       {/* Primary Header Row — mirrors Entire's ultra-clean Title + Context Pill + CTA */}
-      <div className="px-6 pt-5 pb-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="px-4 sm:px-6 pt-5 pb-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0 max-w-full">
           <h1
             className="m-0 text-[20px] font-semibold tracking-[-0.02em] truncate"
             style={{ color: 'var(--ink)' }}
@@ -60,7 +60,7 @@ export function PageHeader({
           {badge}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-2 max-w-full">
           {/* Cluster Context Pill (like `lumen/app v`) */}
           <div className="relative" ref={menuRef}>
             <button
@@ -84,7 +84,7 @@ export function PageHeader({
 
             {menuOpen && (
               <div
-                className="absolute right-0 mt-1.5 w-60 p-1.5 z-40 shadow-xl"
+                className="absolute left-0 sm:left-auto sm:right-0 mt-1.5 w-60 max-w-[calc(100vw-2rem)] p-1.5 z-40 shadow-xl"
                 style={{
                   background: 'var(--sheet)',
                   border: '1px solid var(--border)',
@@ -158,9 +158,9 @@ export function PageHeader({
 
       {/* Control Strip (Segmented Tabs + Search) */}
       {(controlsLeft || controlsRight) && (
-        <div className="px-6 pb-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">{controlsLeft}</div>
-          <div className="flex flex-wrap items-center gap-2.5">{controlsRight}</div>
+        <div className="px-4 sm:px-6 pb-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">{controlsLeft}</div>
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">{controlsRight}</div>
         </div>
       )}
     </div>
