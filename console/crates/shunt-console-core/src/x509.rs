@@ -308,8 +308,8 @@ fn decode_der_string(tag: u8, bytes: &[u8]) -> Option<String> {
         // BMPString (UTF-16BE)
         0x1E if bytes.len().is_multiple_of(2) => {
             let mut units = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.chunks_exact(2) {
-                units.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+            for &chunk in bytes.as_chunks::<2>().0 {
+                units.push(u16::from_be_bytes(chunk));
             }
             String::from_utf16(&units).ok()
         }
