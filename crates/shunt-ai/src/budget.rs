@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use serde::Deserialize;
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
 use shunt_plugin_sdk::{
     BufferedResponse, BuildContext, Bytes, Clock, DistributedStore, FailurePolicy, Flow,
     HeaderName, HeaderValue, HookMask, HookResult, HttpPlugin, PluginBuildError, PluginConfig,
-    PluginFactory, RequestCtx, RequestSummary, ResponseHead, StatusCode,
+    PluginFactory, RequestCtx, RequestSummary, ResponseHead, StatusCode, SyncedTableSnapshot,
 };
 use tracing::{info, warn};
 
@@ -17,7 +18,9 @@ use crate::alerts::{
     push_alert_event_ref,
 };
 use crate::generation::AiRecordedCost;
-use crate::pricing::{ModelPricing, PricingCatalog, nano_usd_to_usd, usd_to_nano_usd};
+use crate::pricing::{
+    ModelPricing, PricingCatalog, SyncedPricingCatalog, nano_usd_to_usd, usd_to_nano_usd,
+};
 use crate::token_rate_limit::apply_signed_delta;
 use crate::tokens::estimate_request_tokens;
 use crate::types::{
@@ -42,9 +45,9 @@ fn default_reserve_output_tokens_cap() -> u64 {
     1024
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BudgetScope {
+pub enum BudgetScope {
     #[default]
     VirtualKey,
     Team,
@@ -53,9 +56,9 @@ enum BudgetScope {
     Global,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BudgetMode {
+pub enum BudgetMode {
     /// Reject requests when spend >= hard limit (`429` or `402`).
     #[default]
     Hard,
@@ -63,66 +66,87 @@ enum BudgetMode {
     Soft,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct TeamBudgetConfig {
-    limit_usd: f64,
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct TeamBudgetConfig {
+    pub limit_usd: f64,
     #[serde(default)]
-    soft_limit_usd: Option<f64>,
+    pub soft_limit_usd: Option<f64>,
     #[serde(default)]
-    window: Option<BudgetWindow>,
+    pub window: Option<BudgetWindow>,
 }
 
-#[derive(Debug, Deserialize)]
+/// JSON payload synchronized via Channel 2 (`ai.budgets`) for `"org:<slug>"` or
+/// `"team:<org>/<team>"` (or `"team:<team>"`) budget ceilings.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SyncedBudgetPayload {
+    pub limit_usd: f64,
+    #[serde(default)]
+    pub soft_limit_usd: Option<f64>,
+    #[serde(default)]
+    pub window: Option<BudgetWindow>,
+    #[serde(default)]
+    pub mode: Option<BudgetMode>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
-struct AiBudgetConfig {
+pub struct AiBudgetConfig {
     /// Primary spend tracking scope (`"virtual_key"` default, `"team"`, `"org"`, `"end_user"`, or `"global"`).
-    scope: BudgetScope,
+    pub scope: BudgetScope,
     /// Default hard budget limit in USD per window (overridden by `AiKeyPolicy::budget_usd`).
-    default_limit_usd: Option<f64>,
+    pub default_limit_usd: Option<f64>,
     /// Default soft warning threshold as a fraction of hard limit in `(0.0, 1.0]` (default: `0.8`).
     #[serde(default = "default_soft_warning_ratio")]
-    soft_warning_ratio: f64,
+    pub soft_warning_ratio: f64,
     /// Default budget accumulation window (default: `"daily"`).
-    window: BudgetWindow,
+    pub window: BudgetWindow,
     /// Enforcement mode (`"hard"` default or `"soft"`).
-    mode: BudgetMode,
+    pub mode: BudgetMode,
     /// HTTP status returned on hard budget rejection (`429` default or `402`).
     #[serde(default = "default_reject_status")]
-    reject_status: u16,
+    pub reject_status: u16,
     /// Include bundled frontier/open model pricing table (default: true).
     #[serde(default = "default_true")]
-    use_builtin_pricing: bool,
+    pub use_builtin_pricing: bool,
     /// User-supplied exact or wildcard model pricing overrides (USD per 1M tokens).
     #[serde(default)]
-    pricing: HashMap<String, ModelPricing>,
+    pub pricing: HashMap<String, ModelPricing>,
     /// Optional path to an external JSON pricing catalog (Shunt or LiteLLM format).
     #[serde(default)]
-    pricing_file: Option<PathBuf>,
+    pub pricing_file: Option<PathBuf>,
     /// Optional fallback pricing when a model is not found in `pricing` or built-ins.
     #[serde(default)]
-    default_pricing: Option<ModelPricing>,
+    pub default_pricing: Option<ModelPricing>,
     /// Optional per-team aggregate budgets enforced in addition to per-key budgets.
     #[serde(default)]
-    team_budgets: HashMap<String, TeamBudgetConfig>,
+    pub team_budgets: HashMap<String, TeamBudgetConfig>,
     /// Optional per-organization aggregate budgets enforced in addition to team/key budgets.
     #[serde(default)]
-    org_budgets: HashMap<String, TeamBudgetConfig>,
+    pub org_budgets: HashMap<String, TeamBudgetConfig>,
     /// Optional per-end-user rolling spend budget (USD) enforced when `AiEndUser` is present.
     #[serde(default)]
-    end_user_budget_usd: Option<f64>,
+    pub end_user_budget_usd: Option<f64>,
     /// Optional budget window for `end_user_budget_usd` (defaults to `window`).
     #[serde(default)]
-    end_user_budget_window: Option<BudgetWindow>,
+    pub end_user_budget_window: Option<BudgetWindow>,
     /// Atomically reserve estimated request cost pre-flight and reconcile against actual usage
     /// in `on_complete` (default: false) to prevent concurrent bursts from overshooting hard limits.
     #[serde(default)]
-    preflight_reserve: bool,
+    pub preflight_reserve: bool,
     /// Cap on estimated output tokens reserved during `preflight_reserve` (default: `1024`).
     #[serde(default = "default_reserve_output_tokens_cap")]
-    reserve_output_tokens_cap: u64,
+    pub reserve_output_tokens_cap: u64,
     /// Use the gateway's configured distributed store (e.g., Redis/Valkey) when available (default: true).
     #[serde(default = "default_true")]
-    distributed: bool,
+    pub distributed: bool,
+    /// Optional Channel 2 `SyncedTable` namespace (e.g., `"ai.budgets"`) for live org/team budgets.
+    #[serde(default)]
+    pub sync_namespace: Option<String>,
+    /// Optional Channel 2 `SyncedTable` namespace (e.g., `"ai.pricing"`) for live model pricing overrides.
+    #[serde(default)]
+    pub pricing_sync_namespace: Option<String>,
 }
 
 impl Default for AiBudgetConfig {
@@ -145,6 +169,8 @@ impl Default for AiBudgetConfig {
             preflight_reserve: false,
             reserve_output_tokens_cap: default_reserve_output_tokens_cap(),
             distributed: true,
+            sync_namespace: None,
+            pricing_sync_namespace: None,
         }
     }
 }
@@ -158,6 +184,7 @@ struct BudgetTarget {
     window_id: u64,
     hard_limit_nano: u64,
     soft_limit_nano: u64,
+    mode: BudgetMode,
 }
 
 /// Per-request budget inspection result attached to `RequestCtx::extensions`.
@@ -375,16 +402,124 @@ struct CompiledTeamBudget {
     hard_limit_nano: u64,
     soft_limit_nano: u64,
     window: BudgetWindow,
+    mode: Option<BudgetMode>,
+    enabled: bool,
+}
+
+#[derive(Debug, Default)]
+struct CompiledSyncedBudgets {
+    orgs: HashMap<String, CompiledTeamBudget>,
+    teams_scoped: HashMap<String, HashMap<String, CompiledTeamBudget>>,
+    teams_unscoped: HashMap<String, CompiledTeamBudget>,
+}
+
+fn compile_synced_budgets(
+    snap: &SyncedTableSnapshot,
+    default_window: BudgetWindow,
+    soft_warning_ratio: f64,
+) -> CompiledSyncedBudgets {
+    let mut out = CompiledSyncedBudgets::default();
+    for (raw_key, raw_val) in snap.iter() {
+        let payload: SyncedBudgetPayload = match serde_json::from_value((**raw_val).clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(
+                    namespace = "ai.budgets",
+                    key = %raw_key,
+                    error = %err,
+                    "skipping malformed synced budget entry"
+                );
+                continue;
+            }
+        };
+        if !payload.limit_usd.is_finite() || payload.limit_usd < 0.0 {
+            warn!(
+                namespace = "ai.budgets",
+                key = %raw_key,
+                limit_usd = payload.limit_usd,
+                "skipping synced budget entry with invalid limit_usd"
+            );
+            continue;
+        }
+        let hard_limit_nano = usd_to_nano_usd(payload.limit_usd);
+        let soft_limit_nano = match payload.soft_limit_usd {
+            Some(s) if s.is_finite() && s >= 0.0 => usd_to_nano_usd(s).min(hard_limit_nano),
+            Some(s) => {
+                warn!(
+                    namespace = "ai.budgets",
+                    key = %raw_key,
+                    soft_limit_usd = s,
+                    "skipping synced budget entry with invalid soft_limit_usd"
+                );
+                continue;
+            }
+            None => usd_to_nano_usd(payload.limit_usd * soft_warning_ratio),
+        };
+        let entry = CompiledTeamBudget {
+            hard_limit_nano,
+            soft_limit_nano,
+            window: payload.window.unwrap_or(default_window),
+            mode: payload.mode,
+            enabled: payload.enabled.unwrap_or(true),
+        };
+        let key = raw_key.trim();
+        if let Some(org_slug) = key
+            .strip_prefix("org:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.orgs.insert(org_slug.to_owned(), entry);
+        } else if let Some(rest) = key.strip_prefix("team:") {
+            if let Some((org_slug, team_slug)) = rest.split_once('/') {
+                let org_slug = org_slug.trim();
+                let team_slug = team_slug.trim();
+                if !org_slug.is_empty() && !team_slug.is_empty() {
+                    out.teams_scoped
+                        .entry(org_slug.to_owned())
+                        .or_default()
+                        .insert(team_slug.to_owned(), entry);
+                } else {
+                    warn!(
+                        namespace = "ai.budgets",
+                        key = %raw_key,
+                        "skipping synced budget entry with empty org or team slug"
+                    );
+                }
+            } else {
+                let team_slug = rest.trim();
+                if !team_slug.is_empty() {
+                    out.teams_unscoped.insert(team_slug.to_owned(), entry);
+                } else {
+                    warn!(
+                        namespace = "ai.budgets",
+                        key = %raw_key,
+                        "skipping synced budget entry with empty team slug"
+                    );
+                }
+            }
+        } else {
+            warn!(
+                namespace = "ai.budgets",
+                key = %raw_key,
+                "skipping unrecognized synced budget key (expected `org:<slug>` or `team:<org>/<team>`)"
+            );
+        }
+    }
+    out
 }
 
 /// Factory for the `ai-budget` plugin.
 pub struct AiBudgetFactory {
     metrics: Arc<AiMetrics>,
+    shared_ledgers: Mutex<HashMap<String, Arc<SpendLedgerTable>>>,
 }
 
 impl AiBudgetFactory {
     pub fn new(metrics: Arc<AiMetrics>) -> Self {
-        Self { metrics }
+        Self {
+            metrics,
+            shared_ledgers: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -428,7 +563,20 @@ impl PluginFactory for AiBudgetFactory {
             }
         };
 
-        let catalog = PricingCatalog::new_with_file(
+        let sync_namespace = cfg
+            .sync_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let pricing_sync_namespace = cfg
+            .pricing_sync_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let base_catalog = PricingCatalog::new_with_file(
             cfg.pricing,
             cfg.use_builtin_pricing,
             cfg.default_pricing,
@@ -438,6 +586,10 @@ impl PluginFactory for AiBudgetFactory {
             plugin: self.name().to_owned(),
             message: msg,
         })?;
+        let pricing_table = pricing_sync_namespace
+            .as_deref()
+            .and_then(|ns| ctx.synced_table(ns));
+        let catalog = SyncedPricingCatalog::new(base_catalog, pricing_table.as_deref());
 
         let compile_group_budgets = |map: HashMap<String, TeamBudgetConfig>,
                                      prefix: &str|
@@ -472,6 +624,8 @@ impl PluginFactory for AiBudgetFactory {
                         hard_limit_nano,
                         soft_limit_nano,
                         window: tb.window.unwrap_or(cfg.window),
+                        mode: None,
+                        enabled: true,
                     },
                 );
             }
@@ -480,6 +634,20 @@ impl PluginFactory for AiBudgetFactory {
 
         let team_budgets = compile_group_budgets(cfg.team_budgets, "team_budgets")?;
         let org_budgets = compile_group_budgets(cfg.org_budgets, "org_budgets")?;
+
+        let synced_budgets = sync_namespace.as_ref().and_then(|ns| {
+            ctx.synced_table(ns).map(|table| {
+                let store = Arc::new(ArcSwap::from_pointee(CompiledSyncedBudgets::default()));
+                let store_for_cb = Arc::clone(&store);
+                let default_win = cfg.window;
+                let soft_ratio = cfg.soft_warning_ratio;
+                table.subscribe(Arc::new(move |snap| {
+                    let compiled = compile_synced_budgets(snap, default_win, soft_ratio);
+                    store_for_cb.store(Arc::new(compiled));
+                }));
+                store
+            })
+        });
 
         if let Some(eu) = cfg.end_user_budget_usd
             && (!eu.is_finite() || eu < 0.0)
@@ -490,9 +658,24 @@ impl PluginFactory for AiBudgetFactory {
             });
         }
 
-        let ledger = ctx
-            .state_handle()
-            .get_or_init("ai_budget_ledger", SpendLedgerTable::new);
+        // Synced Channel 2 budgets (`ai.budgets`) represent cluster-wide org/team/virtual-key
+        // ceilings, so all routes subscribed to the same `sync_namespace` share one spend ledger.
+        let (budget_scope_id, ledger) = if let Some(ref ns) = sync_namespace {
+            let mut guard = self
+                .shared_ledgers
+                .lock()
+                .expect("shared_ledgers lock poisoned");
+            let shared = guard
+                .entry(ns.clone())
+                .or_insert_with(|| Arc::new(SpendLedgerTable::new()));
+            (format!("sync:{ns}"), Arc::clone(shared))
+        } else {
+            (
+                ctx.scope_id().to_owned(),
+                ctx.state_handle()
+                    .get_or_init("ai_budget_ledger", SpendLedgerTable::new),
+            )
+        };
         let distributed = if cfg.distributed {
             ctx.distributed_store()
         } else {
@@ -500,7 +683,8 @@ impl PluginFactory for AiBudgetFactory {
         };
 
         Ok(Arc::new(AiBudgetPlugin {
-            scope_id: ctx.scope_id().to_owned(),
+            scope_id: budget_scope_id,
+            route_scope_id: ctx.scope_id().to_owned(),
             scope: cfg.scope,
             default_limit_usd: cfg.default_limit_usd,
             soft_warning_ratio: cfg.soft_warning_ratio,
@@ -510,6 +694,7 @@ impl PluginFactory for AiBudgetFactory {
             catalog,
             team_budgets,
             org_budgets,
+            synced_budgets,
             end_user_budget_usd: cfg.end_user_budget_usd,
             end_user_budget_window: cfg.end_user_budget_window.unwrap_or(cfg.window),
             preflight_reserve: cfg.preflight_reserve,
@@ -530,15 +715,17 @@ impl PluginFactory for AiBudgetFactory {
 /// or hard `429`/`402` rejections locally or across Redis replicas.
 pub struct AiBudgetPlugin {
     scope_id: String,
+    route_scope_id: String,
     scope: BudgetScope,
     default_limit_usd: Option<f64>,
     soft_warning_ratio: f64,
     default_window: BudgetWindow,
     mode: BudgetMode,
     reject_status: StatusCode,
-    catalog: PricingCatalog,
+    catalog: SyncedPricingCatalog,
     team_budgets: HashMap<String, CompiledTeamBudget>,
     org_budgets: HashMap<String, CompiledTeamBudget>,
+    synced_budgets: Option<Arc<ArcSwap<CompiledSyncedBudgets>>>,
     end_user_budget_usd: Option<f64>,
     end_user_budget_window: BudgetWindow,
     preflight_reserve: bool,
@@ -547,6 +734,14 @@ pub struct AiBudgetPlugin {
     ledger: Arc<SpendLedgerTable>,
     distributed: Option<Arc<dyn DistributedStore>>,
     metrics: Arc<AiMetrics>,
+}
+
+enum ExplicitBudget<'a> {
+    Enabled {
+        scope_key: String,
+        budget: &'a CompiledTeamBudget,
+    },
+    Disabled,
 }
 
 impl AiBudgetPlugin {
@@ -579,13 +774,99 @@ impl AiBudgetPlugin {
         pricing.cost_nano_usd(est.input_tokens, 0, est_out)
     }
 
+    fn resolve_explicit_team_budget<'a>(
+        &'a self,
+        synced: Option<&'a CompiledSyncedBudgets>,
+        org: Option<&str>,
+        team: &str,
+    ) -> Option<ExplicitBudget<'a>> {
+        let synced_team = synced.and_then(|s| {
+            org.and_then(|o| {
+                s.teams_scoped
+                    .get(o)
+                    .and_then(|m| m.get(team))
+                    .map(|tb| (format!("{o}/{team}"), tb))
+            })
+            .or_else(|| s.teams_unscoped.get(team).map(|tb| (team.to_owned(), tb)))
+        });
+        if let Some((scope_key, tb)) = synced_team {
+            return Some(if tb.enabled {
+                ExplicitBudget::Enabled {
+                    scope_key,
+                    budget: tb,
+                }
+            } else {
+                ExplicitBudget::Disabled
+            });
+        }
+        self.team_budgets
+            .get(team)
+            .map(|tb| ExplicitBudget::Enabled {
+                scope_key: team.to_owned(),
+                budget: tb,
+            })
+    }
+
+    fn resolve_explicit_org_budget<'a>(
+        &'a self,
+        synced: Option<&'a CompiledSyncedBudgets>,
+        org: &str,
+    ) -> Option<ExplicitBudget<'a>> {
+        if let Some(ob) = synced.and_then(|s| s.orgs.get(org)) {
+            return Some(if ob.enabled {
+                ExplicitBudget::Enabled {
+                    scope_key: org.to_owned(),
+                    budget: ob,
+                }
+            } else {
+                ExplicitBudget::Disabled
+            });
+        }
+        self.org_budgets.get(org).map(|ob| ExplicitBudget::Enabled {
+            scope_key: org.to_owned(),
+            budget: ob,
+        })
+    }
+
+    fn push_scoped_target(
+        &self,
+        targets: &mut Vec<BudgetTarget>,
+        now_ms: u64,
+        kind: (&str, &str),
+        scope_key: &str,
+        budget: &CompiledTeamBudget,
+    ) {
+        let (label_prefix, ledger_prefix) = kind;
+        let dur = budget.window.as_duration();
+        let win_ms = dur.as_millis().max(1) as u64;
+        let window_id = now_ms / win_ms;
+        targets.push(BudgetTarget {
+            label: format!("{label_prefix}:{scope_key}"),
+            local_key: format!("{ledger_prefix}:{scope_key}"),
+            dist_key: format!(
+                "ai_budget:{}:{ledger_prefix}:{scope_key}:{}",
+                self.scope_id,
+                budget.window.label()
+            ),
+            window: dur,
+            window_id,
+            hard_limit_nano: budget.hard_limit_nano,
+            soft_limit_nano: budget.soft_limit_nano,
+            mode: budget.mode.unwrap_or(self.mode),
+        });
+    }
+
     fn resolve_targets(&self, ctx: &RequestCtx) -> Vec<BudgetTarget> {
         let now_ms = self.clock.now_ms();
         let policy = ctx.get_ext::<AiKeyPolicy>();
+        let org = policy.and_then(|p| p.org.as_deref());
+        let team = policy.and_then(|p| p.team.as_deref());
         let end_user = ctx.get_ext::<AiEndUser>().map(|u| u.0.as_str());
         let requested_model = ctx
             .get_ext::<AiRequestMeta>()
             .map(|m| m.requested_model.as_str());
+        let synced_guard = self.synced_budgets.as_ref().map(|s| s.load());
+        let synced_ref = synced_guard.as_deref().map(Arc::as_ref);
         let mut targets = Vec::with_capacity(4);
 
         // 1. Primary budget target (key, team, org, end_user, or global)
@@ -593,51 +874,167 @@ impl AiBudgetPlugin {
         let primary_window = policy
             .and_then(|p| p.budget_window)
             .unwrap_or(self.default_window);
-
-        if let Some(limit_usd) = primary_limit_usd {
+        let primary_budget = primary_limit_usd.map(|limit_usd| {
             let hard_limit_nano = usd_to_nano_usd(limit_usd);
             let soft_limit_nano = policy
                 .and_then(|p| p.budget_soft_limit_usd)
                 .map(|s| usd_to_nano_usd(s).min(hard_limit_nano))
                 .unwrap_or_else(|| usd_to_nano_usd(limit_usd * self.soft_warning_ratio));
-
-            let subject = match self.scope {
-                BudgetScope::VirtualKey => policy
-                    .map(|p| format!("key:{}", p.key_id))
-                    .unwrap_or_else(|| format!("ip:{}", ctx.client_addr.ip())),
-                BudgetScope::Team => policy
-                    .and_then(|p| p.team.as_deref().map(|t| format!("team:{t}")))
-                    .or_else(|| policy.map(|p| format!("key:{}", p.key_id)))
-                    .unwrap_or_else(|| "global".to_owned()),
-                BudgetScope::Org => policy
-                    .and_then(|p| p.org.as_deref().map(|o| format!("org:{o}")))
-                    .or_else(|| policy.and_then(|p| p.team.as_deref().map(|t| format!("team:{t}"))))
-                    .or_else(|| policy.map(|p| format!("key:{}", p.key_id)))
-                    .unwrap_or_else(|| "global".to_owned()),
-                BudgetScope::EndUser => end_user
-                    .map(|u| format!("user:{u}"))
-                    .or_else(|| policy.map(|p| format!("key:{}", p.key_id)))
-                    .unwrap_or_else(|| format!("ip:{}", ctx.client_addr.ip())),
-                BudgetScope::Global => "global".to_owned(),
-            };
-            let dur = primary_window.as_duration();
-            let win_ms = dur.as_millis().max(1) as u64;
-            let window_id = now_ms / win_ms;
-            let local_key = format!("primary:{subject}");
-            let dist_key = format!(
-                "ai_budget:{}:{subject}:{}",
-                self.scope_id,
-                primary_window.label()
-            );
-            targets.push(BudgetTarget {
-                label: subject,
-                local_key,
-                dist_key,
-                window: dur,
-                window_id,
+            CompiledTeamBudget {
                 hard_limit_nano,
                 soft_limit_nano,
-            });
+                window: primary_window,
+                mode: Some(self.mode),
+                enabled: true,
+            }
+        });
+
+        let push_primary_fallback = |targets: &mut Vec<BudgetTarget>, subject: String| {
+            if let Some(ref b) = primary_budget {
+                let dur = b.window.as_duration();
+                let win_ms = dur.as_millis().max(1) as u64;
+                let window_id = now_ms / win_ms;
+                let local_key = format!("primary:{subject}");
+                let dist_key =
+                    format!("ai_budget:{}:{subject}:{}", self.scope_id, b.window.label());
+                targets.push(BudgetTarget {
+                    label: subject,
+                    local_key,
+                    dist_key,
+                    window: dur,
+                    window_id,
+                    hard_limit_nano: b.hard_limit_nano,
+                    soft_limit_nano: b.soft_limit_nano,
+                    mode: self.mode,
+                });
+            }
+        };
+
+        let (mut handled_team, mut handled_org, mut handled_end_user) = (false, false, false);
+
+        match self.scope {
+            BudgetScope::VirtualKey => {
+                let subject = policy
+                    .map(|p| format!("key:{}", p.key_id))
+                    .unwrap_or_else(|| format!("ip:{}", ctx.client_addr.ip()));
+                push_primary_fallback(&mut targets, subject);
+            }
+            BudgetScope::Team => {
+                if let Some(team_slug) = team {
+                    handled_team = true;
+                    match self.resolve_explicit_team_budget(synced_ref, org, team_slug) {
+                        Some(ExplicitBudget::Enabled { scope_key, budget }) => {
+                            self.push_scoped_target(
+                                &mut targets,
+                                now_ms,
+                                ("team", "team_agg"),
+                                &scope_key,
+                                budget,
+                            );
+                        }
+                        Some(ExplicitBudget::Disabled) => {}
+                        None => {
+                            if let Some(ref b) = primary_budget {
+                                self.push_scoped_target(
+                                    &mut targets,
+                                    now_ms,
+                                    ("team", "team_agg"),
+                                    team_slug,
+                                    b,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let subject = policy
+                        .map(|p| format!("key:{}", p.key_id))
+                        .unwrap_or_else(|| "global".to_owned());
+                    push_primary_fallback(&mut targets, subject);
+                }
+            }
+            BudgetScope::Org => {
+                if let Some(org_slug) = org {
+                    handled_org = true;
+                    match self.resolve_explicit_org_budget(synced_ref, org_slug) {
+                        Some(ExplicitBudget::Enabled { scope_key, budget }) => {
+                            self.push_scoped_target(
+                                &mut targets,
+                                now_ms,
+                                ("org", "org_agg"),
+                                &scope_key,
+                                budget,
+                            );
+                        }
+                        Some(ExplicitBudget::Disabled) => {}
+                        None => {
+                            if let Some(ref b) = primary_budget {
+                                self.push_scoped_target(
+                                    &mut targets,
+                                    now_ms,
+                                    ("org", "org_agg"),
+                                    org_slug,
+                                    b,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(team_slug) = team {
+                    handled_team = true;
+                    match self.resolve_explicit_team_budget(synced_ref, None, team_slug) {
+                        Some(ExplicitBudget::Enabled { scope_key, budget }) => {
+                            self.push_scoped_target(
+                                &mut targets,
+                                now_ms,
+                                ("team", "team_agg"),
+                                &scope_key,
+                                budget,
+                            );
+                        }
+                        Some(ExplicitBudget::Disabled) => {}
+                        None => {
+                            if let Some(ref b) = primary_budget {
+                                self.push_scoped_target(
+                                    &mut targets,
+                                    now_ms,
+                                    ("team", "team_agg"),
+                                    team_slug,
+                                    b,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let subject = policy
+                        .map(|p| format!("key:{}", p.key_id))
+                        .unwrap_or_else(|| "global".to_owned());
+                    push_primary_fallback(&mut targets, subject);
+                }
+            }
+            BudgetScope::EndUser => {
+                if let Some(eu) = end_user {
+                    handled_end_user = true;
+                    if let Some(eu_limit) = self.end_user_budget_usd {
+                        let b = CompiledTeamBudget {
+                            hard_limit_nano: usd_to_nano_usd(eu_limit),
+                            soft_limit_nano: usd_to_nano_usd(eu_limit * self.soft_warning_ratio),
+                            window: self.end_user_budget_window,
+                            mode: Some(self.mode),
+                            enabled: true,
+                        };
+                        self.push_scoped_target(&mut targets, now_ms, ("user", "user_agg"), eu, &b);
+                    } else if let Some(ref b) = primary_budget {
+                        self.push_scoped_target(&mut targets, now_ms, ("user", "user_agg"), eu, b);
+                    }
+                } else {
+                    let subject = policy
+                        .map(|p| format!("key:{}", p.key_id))
+                        .unwrap_or_else(|| format!("ip:{}", ctx.client_addr.ip()));
+                    push_primary_fallback(&mut targets, subject);
+                }
+            }
+            BudgetScope::Global => {
+                push_primary_fallback(&mut targets, format!("global:{}", self.route_scope_id));
+            }
         }
 
         // 2. Per-key per-model budget override (`model_limits.<pat>.budget_usd`)
@@ -664,85 +1061,46 @@ impl AiBudgetPlugin {
                 window_id,
                 hard_limit_nano,
                 soft_limit_nano,
+                mode: self.mode,
             });
         }
 
-        // 3. Additional per-team aggregate budget
-        if let Some(team) = policy.and_then(|p| p.team.as_deref())
-            && let Some(tb) = self.team_budgets.get(team)
+        // 3. Additional per-team aggregate budget (Channel 2 `ai.budgets` overrides static `team_budgets`)
+        if !handled_team
+            && let Some(team_slug) = team
+            && let Some(ExplicitBudget::Enabled { scope_key, budget }) =
+                self.resolve_explicit_team_budget(synced_ref, org, team_slug)
         {
-            let subject = format!("team:{team}");
-            let already_present = targets.iter().any(|t| t.label == subject);
-            if !already_present {
-                let dur = tb.window.as_duration();
-                let win_ms = dur.as_millis().max(1) as u64;
-                let window_id = now_ms / win_ms;
-                targets.push(BudgetTarget {
-                    label: subject,
-                    local_key: format!("team_agg:{team}"),
-                    dist_key: format!(
-                        "ai_budget:{}:team_agg:{team}:{}",
-                        self.scope_id,
-                        tb.window.label()
-                    ),
-                    window: dur,
-                    window_id,
-                    hard_limit_nano: tb.hard_limit_nano,
-                    soft_limit_nano: tb.soft_limit_nano,
-                });
-            }
+            self.push_scoped_target(
+                &mut targets,
+                now_ms,
+                ("team", "team_agg"),
+                &scope_key,
+                budget,
+            );
         }
 
-        // 4. Additional per-organization aggregate budget
-        if let Some(org) = policy.and_then(|p| p.org.as_deref())
-            && let Some(ob) = self.org_budgets.get(org)
+        // 4. Additional per-organization aggregate budget (Channel 2 `ai.budgets` overrides static `org_budgets`)
+        if !handled_org
+            && let Some(org_slug) = org
+            && let Some(ExplicitBudget::Enabled { scope_key, budget }) =
+                self.resolve_explicit_org_budget(synced_ref, org_slug)
         {
-            let subject = format!("org:{org}");
-            let already_present = targets.iter().any(|t| t.label == subject);
-            if !already_present {
-                let dur = ob.window.as_duration();
-                let win_ms = dur.as_millis().max(1) as u64;
-                let window_id = now_ms / win_ms;
-                targets.push(BudgetTarget {
-                    label: subject,
-                    local_key: format!("org_agg:{org}"),
-                    dist_key: format!(
-                        "ai_budget:{}:org_agg:{org}:{}",
-                        self.scope_id,
-                        ob.window.label()
-                    ),
-                    window: dur,
-                    window_id,
-                    hard_limit_nano: ob.hard_limit_nano,
-                    soft_limit_nano: ob.soft_limit_nano,
-                });
-            }
+            self.push_scoped_target(&mut targets, now_ms, ("org", "org_agg"), &scope_key, budget);
         }
 
         // 5. Additional per-end-user rolling budget
-        if let (Some(eu), Some(eu_limit)) = (end_user, self.end_user_budget_usd) {
-            let subject = format!("user:{eu}");
-            let already_present = targets.iter().any(|t| t.label == subject);
-            if !already_present {
-                let hard_limit_nano = usd_to_nano_usd(eu_limit);
-                let soft_limit_nano = usd_to_nano_usd(eu_limit * self.soft_warning_ratio);
-                let dur = self.end_user_budget_window.as_duration();
-                let win_ms = dur.as_millis().max(1) as u64;
-                let window_id = now_ms / win_ms;
-                targets.push(BudgetTarget {
-                    label: subject,
-                    local_key: format!("user_agg:{eu}"),
-                    dist_key: format!(
-                        "ai_budget:{}:user_agg:{eu}:{}",
-                        self.scope_id,
-                        self.end_user_budget_window.label()
-                    ),
-                    window: dur,
-                    window_id,
-                    hard_limit_nano,
-                    soft_limit_nano,
-                });
-            }
+        if !handled_end_user
+            && let (Some(eu), Some(eu_limit)) = (end_user, self.end_user_budget_usd)
+        {
+            let b = CompiledTeamBudget {
+                hard_limit_nano: usd_to_nano_usd(eu_limit),
+                soft_limit_nano: usd_to_nano_usd(eu_limit * self.soft_warning_ratio),
+                window: self.end_user_budget_window,
+                mode: Some(self.mode),
+                enabled: true,
+            };
+            self.push_scoped_target(&mut targets, now_ms, ("user", "user_agg"), eu, &b);
         }
 
         targets
@@ -764,7 +1122,7 @@ impl AiBudgetPlugin {
             if spent >= target.hard_limit_nano {
                 let limit_usd = nano_usd_to_usd(target.hard_limit_nano);
                 let spent_usd = nano_usd_to_usd(spent);
-                match self.mode {
+                match target.mode {
                     BudgetMode::Hard => {
                         alerts.push(AiAlertEvent {
                             kind: AiAlertKind::BudgetHardExceeded,
@@ -956,90 +1314,137 @@ impl HttpPlugin for AiBudgetPlugin {
         } else {
             0
         };
-        let enforce_hard = self.mode == BudgetMode::Hard;
+        let any_hard_target = targets.iter().any(|t| t.mode == BudgetMode::Hard);
 
         if let Some(dist) = &self.distributed {
             let dist = Arc::clone(dist);
             let ledger = Arc::clone(&self.ledger);
             return HookResult::pending(async move {
-                if self.preflight_reserve && reserve_nano > 0 && enforce_hard {
+                if self.preflight_reserve && reserve_nano > 0 && any_hard_target {
                     let mut reserved_targets: Vec<BudgetTarget> = Vec::with_capacity(targets.len());
                     let mut spends = Vec::with_capacity(targets.len());
+                    let reserve_i64 = reserve_nano.min(i64::MAX as u64) as i64;
                     for t in &targets {
-                        match dist
-                            .try_consume_quota(
-                                &t.dist_key,
-                                reserve_nano,
-                                t.hard_limit_nano,
-                                t.window,
-                            )
-                            .await
-                        {
-                            Ok(out) if out.allowed => {
-                                reserved_targets.push(t.clone());
-                                spends.push(out.current);
-                            }
-                            Ok(out) => {
-                                let refund = -(reserve_nano.min(i64::MAX as u64) as i64);
-                                for prev in reserved_targets {
-                                    let _ = dist
-                                        .adjust_counter(&prev.dist_key, refund, prev.window)
-                                        .await;
-                                }
-                                let limit_usd = nano_usd_to_usd(t.hard_limit_nano);
-                                let spent_usd = nano_usd_to_usd(out.current);
-                                let mut resp = endpoint_error_response(
-                                    endpoint,
-                                    self.reject_status,
-                                    "budget_exceeded",
-                                    Some("budget_exceeded"),
-                                    &format!(
-                                        "Spend budget exceeded for `{}` (${spent_usd:.6} + reserved ${:.6} > ${limit_usd:.6} USD)",
-                                        t.label,
-                                        nano_usd_to_usd(reserve_nano)
-                                    ),
-                                );
-                                attach_budget_headers(
-                                    &mut resp.headers,
+                        if t.mode == BudgetMode::Hard {
+                            match dist
+                                .try_consume_quota(
+                                    &t.dist_key,
+                                    reserve_nano,
                                     t.hard_limit_nano,
-                                    out.current,
-                                    Some("hard_limit_exceeded"),
-                                );
-                                return Flow::Respond(resp);
-                            }
-                            Err(err) => {
-                                warn!(
-                                    plugin = "ai-budget",
-                                    backend = dist.backend_name(),
-                                    error = %err,
-                                    "distributed pre-flight budget hold failed"
-                                );
-                                let refund = -(reserve_nano.min(i64::MAX as u64) as i64);
-                                for prev in reserved_targets {
-                                    let _ = dist
-                                        .adjust_counter(&prev.dist_key, refund, prev.window)
-                                        .await;
+                                    t.window,
+                                )
+                                .await
+                            {
+                                Ok(out) if out.allowed => {
+                                    reserved_targets.push(t.clone());
+                                    spends.push(out.current);
                                 }
-                                if dist.failure_policy() == FailurePolicy::FailClosed {
-                                    return Flow::Respond(endpoint_error_response(
+                                Ok(out) => {
+                                    let refund = -reserve_i64;
+                                    for prev in reserved_targets {
+                                        let _ = dist
+                                            .adjust_counter(&prev.dist_key, refund, prev.window)
+                                            .await;
+                                    }
+                                    let limit_usd = nano_usd_to_usd(t.hard_limit_nano);
+                                    let spent_usd = nano_usd_to_usd(out.current);
+                                    let mut resp = endpoint_error_response(
                                         endpoint,
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        "server_error",
-                                        Some("budget_store_unavailable"),
-                                        "Distributed budget store unavailable",
-                                    ));
+                                        self.reject_status,
+                                        "budget_exceeded",
+                                        Some("budget_exceeded"),
+                                        &format!(
+                                            "Spend budget exceeded for `{}` (${spent_usd:.6} + reserved ${:.6} > ${limit_usd:.6} USD)",
+                                            t.label,
+                                            nano_usd_to_usd(reserve_nano)
+                                        ),
+                                    );
+                                    attach_budget_headers(
+                                        &mut resp.headers,
+                                        t.hard_limit_nano,
+                                        out.current,
+                                        Some("hard_limit_exceeded"),
+                                    );
+                                    return Flow::Respond(resp);
                                 }
-                                return Flow::Continue;
+                                Err(err) => {
+                                    warn!(
+                                        plugin = "ai-budget",
+                                        backend = dist.backend_name(),
+                                        error = %err,
+                                        "distributed pre-flight budget hold failed"
+                                    );
+                                    let refund = -reserve_i64;
+                                    for prev in reserved_targets {
+                                        let _ = dist
+                                            .adjust_counter(&prev.dist_key, refund, prev.window)
+                                            .await;
+                                    }
+                                    if dist.failure_policy() == FailurePolicy::FailClosed {
+                                        return Flow::Respond(endpoint_error_response(
+                                            endpoint,
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            "server_error",
+                                            Some("budget_store_unavailable"),
+                                            "Distributed budget store unavailable",
+                                        ));
+                                    }
+                                    return Flow::Continue;
+                                }
+                            }
+                        } else {
+                            match dist
+                                .adjust_counter(&t.dist_key, reserve_i64, t.window)
+                                .await
+                            {
+                                Ok(val) => {
+                                    reserved_targets.push(t.clone());
+                                    spends.push(val.max(0) as u64);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        plugin = "ai-budget",
+                                        backend = dist.backend_name(),
+                                        error = %err,
+                                        "distributed pre-flight budget hold failed"
+                                    );
+                                    let refund = -reserve_i64;
+                                    for prev in reserved_targets {
+                                        let _ = dist
+                                            .adjust_counter(&prev.dist_key, refund, prev.window)
+                                            .await;
+                                    }
+                                    if dist.failure_policy() == FailurePolicy::FailClosed {
+                                        return Flow::Respond(endpoint_error_response(
+                                            endpoint,
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            "server_error",
+                                            Some("budget_store_unavailable"),
+                                            "Distributed budget store unavailable",
+                                        ));
+                                    }
+                                    return Flow::Continue;
+                                }
                             }
                         }
                     }
                     let primary_limit_nano = targets.first().map(|t| t.hard_limit_nano);
                     let primary_spent_nano = spends.first().copied().unwrap_or(0);
-                    let warning_reason = targets
+                    let warning_reason = if targets
+                        .iter()
+                        .zip(spends.iter())
+                        .any(|(t, &s)| t.mode == BudgetMode::Soft && s >= t.hard_limit_nano)
+                    {
+                        Some("hard_limit_exceeded_soft_mode")
+                    } else if targets
                         .iter()
                         .zip(spends.iter())
                         .any(|(t, &s)| s >= t.soft_limit_nano)
-                        .then_some("soft_limit_reached");
+                    {
+                        Some("soft_limit_reached")
+                    } else {
+                        None
+                    };
                     ctx.insert_ext(BudgetHoldGuard::new(
                         ledger,
                         Some(dist),
@@ -1108,12 +1513,13 @@ impl HttpPlugin for AiBudgetPlugin {
             let mut reserved_targets: Vec<BudgetTarget> = Vec::with_capacity(targets.len());
             let mut spends_after = Vec::with_capacity(targets.len());
             for t in &targets {
+                let target_enforce_hard = t.mode == BudgetMode::Hard;
                 match self.ledger.try_reserve_spend(
                     &t.local_key,
                     t.window_id,
                     reserve_nano,
                     t.hard_limit_nano,
-                    enforce_hard,
+                    target_enforce_hard,
                 ) {
                     Ok(after) => {
                         reserved_targets.push(t.clone());
@@ -1175,11 +1581,21 @@ impl HttpPlugin for AiBudgetPlugin {
             }
             let primary_limit_nano = targets.first().map(|t| t.hard_limit_nano);
             let primary_spent_nano = spends_after.first().copied().unwrap_or(0);
-            let warning_reason = targets
+            let warning_reason = if targets
+                .iter()
+                .zip(spends_after.iter())
+                .any(|(t, &s)| t.mode == BudgetMode::Soft && s >= t.hard_limit_nano)
+            {
+                Some("hard_limit_exceeded_soft_mode")
+            } else if targets
                 .iter()
                 .zip(spends_after.iter())
                 .any(|(t, &s)| s >= t.soft_limit_nano)
-                .then_some("soft_limit_reached");
+            {
+                Some("soft_limit_reached")
+            } else {
+                None
+            };
             ctx.insert_ext(BudgetHoldGuard::new(
                 Arc::clone(&self.ledger),
                 None,
@@ -1429,5 +1845,940 @@ impl HttpPlugin for AiBudgetPlugin {
             }
         }
         HookResult::Ready(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+    use shunt_plugin_sdk::{
+        HeaderMap, ManualClock, StateStore, SyncedDeltaOp, SyncedTableRegistry, Version,
+    };
+
+    fn test_ctx(id: u64, org: Option<&str>, team: Option<&str>) -> RequestCtx {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mut ctx = RequestCtx::new(id, addr, None);
+        ctx.insert_ext(DetectedEndpoint(AiEndpointKind::ChatCompletions));
+        ctx.insert_ext(AiKeyPolicy {
+            key_id: format!("k-{id}"),
+            team: team.map(str::to_owned),
+            org: org.map(str::to_owned),
+            allowed_models: Vec::new(),
+            allowed_providers: Vec::new(),
+            provider_overrides: HashMap::new(),
+            rpm: None,
+            tpm: None,
+            max_parallel_requests: None,
+            budget_usd: None,
+            budget_soft_limit_usd: None,
+            budget_window: None,
+            model_limits: HashMap::new(),
+            metadata: BTreeMap::new(),
+        });
+        ctx
+    }
+
+    fn record_usage_and_complete(
+        plugin: &dyn HttpPlugin,
+        ctx: &mut RequestCtx,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) {
+        ctx.insert_ext(AiRequestMeta::new(
+            AiEndpointKind::ChatCompletions,
+            model.to_owned(),
+            false,
+            Vec::new(),
+        ));
+        ctx.insert_ext(AiUsage {
+            provider: Some("openai".to_owned()),
+            served_model: Some(model.to_owned()),
+            prompt_tokens: Some(prompt_tokens),
+            cached_prompt_tokens: None,
+            cache_creation_prompt_tokens: None,
+            completion_tokens: Some(completion_tokens),
+            reasoning_tokens: None,
+            total_tokens: Some(prompt_tokens + completion_tokens),
+            first_token_at: None,
+            finish_reason: Some("stop".to_owned()),
+            response_id: None,
+            chunk_count: 1,
+        });
+        let summary = RequestSummary {
+            request_id: ctx.request_id,
+            route_id: None,
+            upstream: Some("openai".to_owned()),
+            endpoint: None,
+            status: Some(StatusCode::OK),
+            attempts: 1,
+            request_bytes: 100,
+            response_bytes: 200,
+            total_duration: Duration::from_millis(10),
+            ttfb: Some(Duration::from_millis(5)),
+            aborted_mid_stream: false,
+            error: None,
+            hook_timings: Vec::new(),
+        };
+        let HookResult::Ready(()) = plugin.on_complete(ctx, &summary) else {
+            panic!("expected synchronous on_complete");
+        };
+    }
+
+    #[test]
+    fn sync_namespace_builds_without_registry_for_dry_run_validation() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let ctx = BuildContext::new("ai-gateway", state, touched);
+        let cfg = PluginConfig::new(json!({
+            "sync_namespace": "ai.budgets",
+            "pricing_sync_namespace": "ai.pricing"
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+        assert_eq!(
+            plugin.hook_mask(),
+            HookMask::REQUEST_BODY_BUFFERED | HookMask::ON_RESPONSE_HEADERS | HookMask::ON_COMPLETE
+        );
+    }
+
+    #[test]
+    fn synced_budgets_org_team_fallback_mode_disable_and_delete() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = Arc::new(ManualClock::new());
+        let ctx = BuildContext::new("ai-gateway", state, touched)
+            .with_clock(clock)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+
+        let cfg = PluginConfig::new(json!({
+            "sync_namespace": "ai.budgets",
+            "pricing_sync_namespace": "ai.pricing",
+            "mode": "hard",
+            "reject_status": 402,
+            "team_budgets": {
+                "search": { "limit_usd": 100.0 }
+            },
+            "org_budgets": {
+                "acme": { "limit_usd": 100.0 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        let budgets_table = synced.get_or_create("ai.budgets");
+        let pricing_table = synced.get_or_create("ai.pricing");
+
+        // 1. Live `ai.pricing` delta: $1000 / 1M input & output => 1000 tokens = $1.00.
+        pricing_table.apply_delta(
+            1,
+            "test-model",
+            SyncedDeltaOp::Upsert(json!({
+                "input_per_million_usd": 1000.0,
+                "output_per_million_usd": 1000.0
+            })),
+        );
+
+        // 2. Malformed JSON / invalid limit_usd in `ai.budgets` are skipped without affecting valid entries.
+        budgets_table.apply_delta(
+            1,
+            "team:bad/entry",
+            SyncedDeltaOp::Upsert(json!({ "limit_usd": -10.0 })),
+        );
+        budgets_table.apply_delta(
+            2,
+            "org:malformed",
+            SyncedDeltaOp::Upsert(json!({ "not_limit": true })),
+        );
+
+        // 3. `team:acme/search` (limit $1.50) overrides `team:search` fallback ($50) and static `team_budgets.search` ($100).
+        budgets_table.apply_delta(
+            3,
+            "team:search",
+            SyncedDeltaOp::Upsert(json!({ "limit_usd": 50.0 })),
+        );
+        budgets_table.apply_delta(
+            4,
+            "team:acme/search",
+            SyncedDeltaOp::Upsert(json!({ "limit_usd": 1.5, "soft_limit_usd": 1.0 })),
+        );
+        budgets_table.apply_delta(
+            5,
+            "org:acme",
+            SyncedDeltaOp::Upsert(json!({ "limit_usd": 10.0 })),
+        );
+
+        // First request for org=acme, team=search: spend = 0 -> allowed, completes with $2.00 cost.
+        let mut rctx1 = test_ctx(1, Some("acme"), Some("search"));
+        let mut body1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        let HookResult::Ready(Flow::Continue) =
+            plugin.on_request_body_buffered(&mut rctx1, &mut body1)
+        else {
+            panic!("first request should continue");
+        };
+        record_usage_and_complete(plugin.as_ref(), &mut rctx1, "test-model", 1000, 1000);
+
+        // Second request for org=acme, team=search: team_agg:acme/search is $2.00 >= $1.50 -> 402 rejected.
+        let mut rctx2 = test_ctx(2, Some("acme"), Some("search"));
+        let mut body2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        match plugin.on_request_body_buffered(&mut rctx2, &mut body2) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::PAYMENT_REQUIRED)
+            }
+            other => panic!(
+                "expected 402 rejection, got {:?}",
+                matches!(other, HookResult::Ready(Flow::Continue))
+            ),
+        }
+
+        // Unscoped team (`org = None`, `team = "search"`): uses `team:search` fallback ($50.0), so allowed!
+        let mut rctx_unscoped = test_ctx(3, None, Some("search"));
+        let mut body_u = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx_unscoped, &mut body_u),
+            HookResult::Ready(Flow::Continue)
+        ));
+
+        // 4. Per-entry `mode: "soft"` overrides plugin `mode: "hard"`: request proceeds with warning header!
+        budgets_table.apply_delta(
+            6,
+            "team:acme/search",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.5,
+                "mode": "soft"
+            })),
+        );
+        let mut rctx3 = test_ctx(4, Some("acme"), Some("search"));
+        let mut body3 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx3, &mut body3),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let mut res_head = ResponseHead {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: HeaderMap::new(),
+        };
+        assert!(matches!(
+            plugin.on_response_headers(&mut rctx3, &mut res_head),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert_eq!(
+            res_head
+                .headers
+                .get("x-shunt-budget-warning")
+                .and_then(|v| v.to_str().ok()),
+            Some("hard_limit_exceeded_soft_mode")
+        );
+
+        // 5. `enabled: Some(false)` disables that synced ceiling and does NOT fall back to static `team_budgets`.
+        budgets_table.apply_delta(
+            7,
+            "team:acme/search",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 0.001,
+                "mode": "hard",
+                "enabled": false
+            })),
+        );
+        let mut rctx4 = test_ctx(5, Some("acme"), Some("search"));
+        let mut body4 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx4, &mut body4),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(
+            !rctx4
+                .get_ext::<AiBudgetState>()
+                .unwrap()
+                .targets
+                .iter()
+                .any(|t| t.label.starts_with("team:"))
+        );
+
+        // 6. `SyncedDeltaOp::Delete` removes the synced entry and reverts to `team:search` (if present) or static `team_budgets`.
+        budgets_table.apply_delta(8, "team:acme/search", SyncedDeltaOp::Delete);
+        budgets_table.apply_delta(9, "team:search", SyncedDeltaOp::Delete);
+        let mut rctx5 = test_ctx(6, Some("acme"), Some("search"));
+        let mut body5 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx5, &mut body5),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let reverted_team_target = rctx5
+            .get_ext::<AiBudgetState>()
+            .unwrap()
+            .targets
+            .iter()
+            .find(|t| t.label == "team:search")
+            .cloned()
+            .expect("should revert to static team_budgets.search");
+        assert_eq!(reverted_team_target.hard_limit_nano, usd_to_nano_usd(100.0));
+    }
+
+    #[test]
+    fn synced_budget_per_entry_hard_mode_and_preflight_reserve_override_soft_default() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = Arc::new(ManualClock::new());
+        let ctx = BuildContext::new("ai-gateway", state, touched)
+            .with_clock(clock)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+
+        let cfg = PluginConfig::new(json!({
+            "sync_namespace": "ai.budgets",
+            "mode": "soft",
+            "preflight_reserve": true,
+            "reserve_output_tokens_cap": 1000,
+            "reject_status": 429,
+            "pricing": {
+                "gpt-4o": { "input_per_million_usd": 1000.0, "output_per_million_usd": 1000.0 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        let budgets_table = synced.get_or_create("ai.budgets");
+        // Team ceiling overrides plugin `mode: soft` with `mode: hard` and limit $0.50.
+        budgets_table.apply_delta(
+            1,
+            "team:acme/ops",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 0.50,
+                "mode": "hard"
+            })),
+        );
+
+        let mut rctx = test_ctx(10, Some("acme"), Some("ops"));
+        rctx.insert_ext(AiRequestMeta::new(
+            AiEndpointKind::ChatCompletions,
+            "gpt-4o".to_owned(),
+            false,
+            Vec::new(),
+        ));
+        // Estimated reserve: 1000 output tokens at $1000/1M = $1.00 > $0.50 -> rejected pre-flight!
+        let mut body = Bytes::from_static(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        match plugin.on_request_body_buffered(&mut rctx, &mut body) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS)
+            }
+            _ => panic!("expected pre-flight 429 rejection when synced target mode is hard"),
+        }
+    }
+
+    #[test]
+    fn standalone_shunt_toml_budget_backward_compatibility() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let ctx = BuildContext::new("ai-gateway", state, touched);
+        let cfg = PluginConfig::new(json!({
+            "default_limit_usd": 10.0,
+            "team_budgets": { "eng": { "limit_usd": 5.0 } },
+            "org_budgets": { "acme": { "limit_usd": 20.0 } },
+            "use_builtin_pricing": true,
+            "pricing": {
+                "custom-x": { "input_per_million_usd": 2.0, "output_per_million_usd": 4.0 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        let mut rctx = test_ctx(20, Some("acme"), Some("eng"));
+        let mut body = Bytes::from_static(br#"{"model":"custom-x","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx, &mut body),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let st = rctx.get_ext::<AiBudgetState>().unwrap();
+        assert!(st.targets.iter().any(|t| t.label == "team:eng"));
+        assert!(st.targets.iter().any(|t| t.label == "org:acme"));
+    }
+
+    fn test_ctx_with_budget(
+        id: u64,
+        org: Option<&str>,
+        team: Option<&str>,
+        budget_usd: Option<f64>,
+    ) -> RequestCtx {
+        let mut ctx = test_ctx(id, org, team);
+        if let Some(p) = ctx.get_ext_mut::<AiKeyPolicy>() {
+            p.budget_usd = budget_usd;
+        }
+        ctx
+    }
+
+    #[test]
+    fn scope_org_with_default_and_policy_limit_enforces_synced_org_budget_disable_and_delete() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = Arc::new(ManualClock::new());
+        let ctx = BuildContext::new("ai-gateway", state, touched)
+            .with_clock(clock)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+
+        let cfg = PluginConfig::new(json!({
+            "scope": "org",
+            "default_limit_usd": 100.0,
+            "sync_namespace": "ai.budgets",
+            "pricing_sync_namespace": "ai.pricing",
+            "mode": "hard",
+            "reject_status": 402,
+            "org_budgets": {
+                "alpha": { "limit_usd": 1.5 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        let pricing_table = synced.get_or_create("ai.pricing");
+        pricing_table.apply_delta(
+            1,
+            "test-model",
+            SyncedDeltaOp::Upsert(json!({
+                "input_per_million_usd": 1000.0,
+                "output_per_million_usd": 1000.0
+            })),
+        );
+
+        let budgets_table = synced.get_or_create("ai.budgets");
+        budgets_table.apply_delta(
+            1,
+            "org:alpha",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": true
+            })),
+        );
+
+        // 1. Even with default_limit_usd=100.0 and policy.budget_usd=50.0, synced org:alpha=$1.00 wins.
+        let mut rctx1 = test_ctx_with_budget(1, Some("alpha"), Some("eng"), Some(50.0));
+        let mut body1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx1, &mut body1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let st1 = rctx1.get_ext::<AiBudgetState>().unwrap();
+        assert_eq!(st1.primary_limit_nano, Some(usd_to_nano_usd(1.0)));
+        assert_eq!(
+            st1.targets
+                .iter()
+                .filter(|t| t.label == "org:alpha")
+                .count(),
+            1
+        );
+        record_usage_and_complete(plugin.as_ref(), &mut rctx1, "test-model", 1000, 1000);
+
+        let mut rctx2 = test_ctx_with_budget(2, Some("alpha"), Some("eng"), Some(50.0));
+        let mut body2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        match plugin.on_request_body_buffered(&mut rctx2, &mut body2) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::PAYMENT_REQUIRED);
+                assert_eq!(
+                    resp.headers
+                        .get("x-shunt-budget-limit-usd")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1.000000")
+                );
+            }
+            _ => panic!("expected 402 rejection on synced org:alpha=$1.00"),
+        }
+
+        // 2. `enabled: false` blocks fallback to static org_budgets.alpha, default_limit_usd, and policy.budget_usd.
+        budgets_table.apply_delta(
+            2,
+            "org:alpha",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": false
+            })),
+        );
+        let mut rctx3 = test_ctx_with_budget(3, Some("alpha"), Some("eng"), Some(50.0));
+        let mut body3 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut rctx3, &mut body3),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(rctx3.get_ext::<AiBudgetState>().is_none());
+
+        // 3. `SyncedDeltaOp::Delete` reverts to static org_budgets.alpha ($1.50) with accumulated $2.00 preserved.
+        budgets_table.apply_delta(3, "org:alpha", SyncedDeltaOp::Delete);
+        let mut rctx4 = test_ctx_with_budget(4, Some("alpha"), Some("eng"), Some(50.0));
+        let mut body4 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        match plugin.on_request_body_buffered(&mut rctx4, &mut body4) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::PAYMENT_REQUIRED);
+                assert_eq!(
+                    resp.headers
+                        .get("x-shunt-budget-limit-usd")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1.500000")
+                );
+            }
+            _ => panic!("expected 402 rejection after Delete restored org_budgets.alpha=$1.50"),
+        }
+
+        // 4. Unified ledger continuity for org without static `org_budgets`: fallback -> Upsert -> Delete.
+        let cfg_fallback = PluginConfig::new(json!({
+            "scope": "org",
+            "default_limit_usd": 3.0,
+            "sync_namespace": "ai.budgets",
+            "pricing_sync_namespace": "ai.pricing",
+            "mode": "hard",
+            "reject_status": 402
+        }));
+        let plugin_fb = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg_fallback, &ctx)
+            .unwrap();
+
+        let mut fb1 = test_ctx(10, Some("beta"), None);
+        let mut fb_body1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin_fb.on_request_body_buffered(&mut fb1, &mut fb_body1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert_eq!(
+            fb1.get_ext::<AiBudgetState>().unwrap().primary_limit_nano,
+            Some(usd_to_nano_usd(3.0))
+        );
+        record_usage_and_complete(plugin_fb.as_ref(), &mut fb1, "test-model", 1000, 1000);
+
+        // Upsert org:beta=$5.00 sees the prior $2.00 fallback spend via unified `org_agg:beta` key.
+        budgets_table.apply_delta(
+            4,
+            "org:beta",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 5.0,
+                "mode": "hard",
+                "enabled": true
+            })),
+        );
+        let mut fb2 = test_ctx(11, Some("beta"), None);
+        let mut fb_body2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin_fb.on_request_body_buffered(&mut fb2, &mut fb_body2),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let st_fb2 = fb2.get_ext::<AiBudgetState>().unwrap();
+        assert_eq!(st_fb2.primary_limit_nano, Some(usd_to_nano_usd(5.0)));
+        assert_eq!(st_fb2.primary_spent_nano, usd_to_nano_usd(2.0));
+        record_usage_and_complete(plugin_fb.as_ref(), &mut fb2, "test-model", 1000, 1000);
+
+        // Delete org:beta reverts cleanly to default_limit_usd ($3.00) with $4.00 spend preserved -> 402!
+        budgets_table.apply_delta(5, "org:beta", SyncedDeltaOp::Delete);
+        let mut fb3 = test_ctx(12, Some("beta"), None);
+        let mut fb_body3 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        match plugin_fb.on_request_body_buffered(&mut fb3, &mut fb_body3) {
+            HookResult::Ready(Flow::Respond(resp)) => {
+                assert_eq!(resp.status, StatusCode::PAYMENT_REQUIRED);
+                assert_eq!(
+                    resp.headers
+                        .get("x-shunt-budget-limit-usd")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("3.000000")
+                );
+            }
+            _ => panic!("expected 402 after Delete reverted org:beta to default_limit_usd=$3.00"),
+        }
+    }
+
+    #[test]
+    fn scope_team_with_default_limit_handles_scoped_unscoped_disable_and_delete() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = Arc::new(ManualClock::new());
+        let ctx = BuildContext::new("ai-gateway", state, touched)
+            .with_clock(clock)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+
+        let cfg = PluginConfig::new(json!({
+            "scope": "team",
+            "default_limit_usd": 100.0,
+            "sync_namespace": "ai.budgets",
+            "pricing_sync_namespace": "ai.pricing",
+            "mode": "hard",
+            "reject_status": 402,
+            "team_budgets": {
+                "eng": { "limit_usd": 1.5 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        let pricing_table = synced.get_or_create("ai.pricing");
+        pricing_table.apply_delta(
+            1,
+            "test-model",
+            SyncedDeltaOp::Upsert(json!({
+                "input_per_million_usd": 1000.0,
+                "output_per_million_usd": 1000.0
+            })),
+        );
+
+        let budgets_table = synced.get_or_create("ai.budgets");
+        // 1. Scoped `team:alpha/eng` must NOT emit a fallback `team:eng` target alongside `team:alpha/eng`.
+        budgets_table.apply_delta(
+            1,
+            "team:alpha/eng",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": true
+            })),
+        );
+
+        let mut r1 = test_ctx_with_budget(1, Some("alpha"), Some("eng"), Some(50.0));
+        let mut b1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r1, &mut b1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let st1 = r1.get_ext::<AiBudgetState>().unwrap();
+        assert_eq!(st1.primary_limit_nano, Some(usd_to_nano_usd(1.0)));
+        assert!(st1.targets.iter().any(|t| t.label == "team:alpha/eng"));
+        assert!(!st1.targets.iter().any(|t| t.label == "team:eng"));
+        record_usage_and_complete(plugin.as_ref(), &mut r1, "test-model", 1000, 1000);
+
+        let mut r2 = test_ctx_with_budget(2, Some("alpha"), Some("eng"), Some(50.0));
+        let mut b2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r2, &mut b2),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+
+        // 2. `enabled: false` on `team:alpha/eng` must NOT fall back to `team:eng` or static `team_budgets.eng`.
+        budgets_table.apply_delta(
+            2,
+            "team:alpha/eng",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": false
+            })),
+        );
+        let mut r3 = test_ctx_with_budget(3, Some("alpha"), Some("eng"), Some(50.0));
+        let mut b3 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r3, &mut b3),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(r3.get_ext::<AiBudgetState>().is_none());
+
+        // 3. Delete `team:alpha/eng` and upsert unscoped `team:eng` ($1.00): not shadowed by default_limit_usd.
+        budgets_table.apply_delta(3, "team:alpha/eng", SyncedDeltaOp::Delete);
+        budgets_table.apply_delta(
+            4,
+            "team:eng",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": true
+            })),
+        );
+        let mut r4 = test_ctx_with_budget(4, Some("alpha"), Some("eng"), Some(50.0));
+        let mut b4 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r4, &mut b4),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert_eq!(
+            r4.get_ext::<AiBudgetState>().unwrap().primary_limit_nano,
+            Some(usd_to_nano_usd(1.0))
+        );
+        record_usage_and_complete(plugin.as_ref(), &mut r4, "test-model", 1000, 1000);
+
+        let mut r5 = test_ctx_with_budget(5, None, Some("eng"), Some(50.0));
+        let mut b5 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r5, &mut b5),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+
+        // 4. `enabled: false` on `team:eng` disables static `team_budgets.eng` + `default_limit_usd`.
+        budgets_table.apply_delta(
+            5,
+            "team:eng",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": false
+            })),
+        );
+        let mut r6 = test_ctx_with_budget(6, None, Some("eng"), Some(50.0));
+        let mut b6 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r6, &mut b6),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(r6.get_ext::<AiBudgetState>().is_none());
+
+        // 5. `SyncedDeltaOp::Delete` on `team:eng` reverts to static `team_budgets.eng` ($1.50) with $2.00 spend.
+        budgets_table.apply_delta(6, "team:eng", SyncedDeltaOp::Delete);
+        let mut r7 = test_ctx_with_budget(7, None, Some("eng"), Some(50.0));
+        let mut b7 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r7, &mut b7),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+    }
+
+    #[test]
+    fn scope_org_with_missing_org_falls_back_to_team_without_shadowing() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = Arc::new(ManualClock::new());
+        let ctx = BuildContext::new("ai-gateway", state, touched)
+            .with_clock(clock)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+
+        let cfg = PluginConfig::new(json!({
+            "scope": "org",
+            "default_limit_usd": 100.0,
+            "sync_namespace": "ai.budgets",
+            "pricing_sync_namespace": "ai.pricing",
+            "mode": "hard",
+            "reject_status": 402,
+            "team_budgets": {
+                "eng": { "limit_usd": 1.5 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        synced.get_or_create("ai.pricing").apply_delta(
+            1,
+            "test-model",
+            SyncedDeltaOp::Upsert(json!({
+                "input_per_million_usd": 1000.0,
+                "output_per_million_usd": 1000.0
+            })),
+        );
+        let budgets_table = synced.get_or_create("ai.budgets");
+        budgets_table.apply_delta(
+            1,
+            "team:eng",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": true
+            })),
+        );
+
+        let mut r1 = test_ctx(1, None, Some("eng"));
+        let mut b1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r1, &mut b1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let st1 = r1.get_ext::<AiBudgetState>().unwrap();
+        assert_eq!(st1.targets.len(), 1);
+        assert_eq!(st1.targets[0].label, "team:eng");
+        assert_eq!(st1.primary_limit_nano, Some(usd_to_nano_usd(1.0)));
+        record_usage_and_complete(plugin.as_ref(), &mut r1, "test-model", 1000, 1000);
+
+        let mut r2 = test_ctx(2, None, Some("eng"));
+        let mut b2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r2, &mut b2),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+
+        budgets_table.apply_delta(
+            2,
+            "team:eng",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 1.0,
+                "mode": "hard",
+                "enabled": false
+            })),
+        );
+        let mut r3 = test_ctx(3, None, Some("eng"));
+        let mut b3 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r3, &mut b3),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(r3.get_ext::<AiBudgetState>().is_none());
+
+        budgets_table.apply_delta(3, "team:eng", SyncedDeltaOp::Delete);
+        let mut r4 = test_ctx(4, None, Some("eng"));
+        let mut b4 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r4, &mut b4),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+    }
+
+    #[test]
+    fn scope_end_user_prefers_end_user_budget_usd_over_default_and_policy_limits() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let clock = Arc::new(ManualClock::new());
+        let ctx = BuildContext::new("ai-gateway", state, touched).with_clock(clock);
+
+        let cfg = PluginConfig::new(json!({
+            "scope": "end_user",
+            "default_limit_usd": 100.0,
+            "end_user_budget_usd": 1.0,
+            "end_user_budget_window": "hourly",
+            "mode": "hard",
+            "reject_status": 402,
+            "pricing": {
+                "test-model": { "input_per_million_usd": 1000.0, "output_per_million_usd": 1000.0 }
+            }
+        }));
+        let plugin = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg, &ctx)
+            .unwrap();
+
+        let mut r1 = test_ctx_with_budget(1, None, None, Some(50.0));
+        r1.insert_ext(AiEndUser("alice".to_owned()));
+        let mut b1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r1, &mut b1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let st1 = r1.get_ext::<AiBudgetState>().unwrap();
+        assert_eq!(st1.targets.len(), 1);
+        assert_eq!(st1.targets[0].label, "user:alice");
+        assert_eq!(st1.targets[0].hard_limit_nano, usd_to_nano_usd(1.0));
+        assert_eq!(st1.targets[0].window, Duration::from_secs(3600));
+        record_usage_and_complete(plugin.as_ref(), &mut r1, "test-model", 1000, 1000);
+
+        let mut r2 = test_ctx_with_budget(2, None, None, Some(50.0));
+        r2.insert_ext(AiEndUser("alice".to_owned()));
+        let mut b2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin.on_request_body_buffered(&mut r2, &mut b2),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+
+        // Without `end_user_budget_usd`, `scope = "end_user"` falls back to `default_limit_usd` / `policy.budget_usd`.
+        let cfg_fb = PluginConfig::new(json!({
+            "scope": "end_user",
+            "default_limit_usd": 1.0,
+            "mode": "hard",
+            "reject_status": 402,
+            "pricing": {
+                "test-model": { "input_per_million_usd": 1000.0, "output_per_million_usd": 1000.0 }
+            }
+        }));
+        let plugin_fb = AiBudgetFactory::new(Arc::new(AiMetrics::default()))
+            .build(&cfg_fb, &ctx)
+            .unwrap();
+
+        let mut fb1 = test_ctx(3, None, None);
+        fb1.insert_ext(AiEndUser("bob".to_owned()));
+        let mut fb_b1 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin_fb.on_request_body_buffered(&mut fb1, &mut fb_b1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert_eq!(
+            fb1.get_ext::<AiBudgetState>().unwrap().primary_limit_nano,
+            Some(usd_to_nano_usd(1.0))
+        );
+        record_usage_and_complete(plugin_fb.as_ref(), &mut fb1, "test-model", 1000, 1000);
+
+        let mut fb2 = test_ctx(4, None, None);
+        fb2.insert_ext(AiEndUser("bob".to_owned()));
+        let mut fb_b2 = Bytes::from_static(br#"{"model":"test-model","messages":[]}"#);
+        assert!(matches!(
+            plugin_fb.on_request_body_buffered(&mut fb2, &mut fb_b2),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
+    }
+
+    #[test]
+    fn synced_namespace_shares_spend_ledger_across_distinct_routes() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let synced = Arc::new(SyncedTableRegistry::new());
+        let clock = Arc::new(ManualClock::new());
+        let factory = AiBudgetFactory::new(Arc::new(AiMetrics::default()));
+
+        let ctx_chat = BuildContext::new("route:ai_chat", Arc::clone(&state), Arc::clone(&touched))
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+        let ctx_resp = BuildContext::new("route:ai_responses", state, touched)
+            .with_clock(clock)
+            .with_synced_tables(Some(Arc::clone(&synced)));
+
+        let plugin_chat = factory
+            .build(
+                &PluginConfig::new(json!({
+                    "sync_namespace": "ai.budgets",
+                    "pricing_sync_namespace": "ai.pricing",
+                    "scope": "virtual_key",
+                    "mode": "hard",
+                })),
+                &ctx_chat,
+            )
+            .unwrap();
+        let plugin_resp = factory
+            .build(
+                &PluginConfig::new(json!({
+                    "sync_namespace": "ai.budgets",
+                    "pricing_sync_namespace": "ai.pricing",
+                    "scope": "virtual_key",
+                    "mode": "hard",
+                    "reject_status": 402,
+                })),
+                &ctx_resp,
+            )
+            .unwrap();
+
+        synced.get_or_create("ai.pricing").apply_delta(
+            1,
+            "gpt-4o-mini",
+            SyncedDeltaOp::Upsert(json!({
+                "input_per_million_usd": 10.0,
+                "output_per_million_usd": 0.0
+            })),
+        );
+        synced.get_or_create("ai.budgets").apply_delta(
+            1,
+            "team:acme/search",
+            SyncedDeltaOp::Upsert(json!({
+                "limit_usd": 0.01,
+                "window": "daily",
+                "mode": "hard",
+                "enabled": true
+            })),
+        );
+
+        let mut r1 = test_ctx_with_budget(1, Some("acme"), Some("search"), Some(1.0));
+        let mut b1 = Bytes::from_static(br#"{"model":"gpt-4o-mini","messages":[]}"#);
+        assert!(matches!(
+            plugin_chat.on_request_body_buffered(&mut r1, &mut b1),
+            HookResult::Ready(Flow::Continue)
+        ));
+        record_usage_and_complete(plugin_chat.as_ref(), &mut r1, "gpt-4o-mini", 1000, 0);
+
+        let mut r2 = test_ctx_with_budget(2, Some("acme"), Some("search"), Some(1.0));
+        let mut b2 = Bytes::from_static(br#"{"model":"gpt-4o-mini","input":"hi"}"#);
+        assert!(matches!(
+            plugin_resp.on_request_body_buffered(&mut r2, &mut b2),
+            HookResult::Ready(Flow::Respond(resp)) if resp.status == StatusCode::PAYMENT_REQUIRED
+        ));
     }
 }

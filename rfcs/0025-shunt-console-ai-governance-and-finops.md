@@ -1,6 +1,6 @@
 # RFC 0025: `shunt-console` — AI Gateway Governance, Virtual Keys & FinOps Ledger
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Crates / Directories:** `shunt-ai`, `console/crates/shunt-console-core`, `console/crates/shunt-console-api`, `console/web`
 - **Depends On:** [RFC 0023](./0023-shunt-console-architecture-and-control-plane.md), [RFC 0009](./0009-virtual-keys-budgets-and-distributed-state.md), [RFC 0015](./0015-guardrails-audit-and-webhooks.md)
 
@@ -20,7 +20,7 @@ Teams adopting Shunt as a self-hosted replacement for LiteLLM or SaaS AI routers
 ## 3. Goals & Non-Goals
 
 ### Goals
-- **Instant fleet-wide virtual key & budget sync (Channel 2):** Mint, update, rotate (with configurable overlap grace window), disable, or revoke virtual keys and budget ceilings across 100% of nodes in ~20–50 ms via `SyncedTable` namespaces (`ai.virtual_keys`, `ai.budgets`, `ai.pricing`).
+- **Instant fleet-wide virtual key & budget sync (Channel 2):** Mint, update, rotate (with configurable overlap grace window), disable, or revoke virtual keys and budget ceilings across 100% of nodes in ~20–50 ms via `SyncedTable` namespaces (`ai.virtual_keys`, `ai.budgets`, `ai.pricing`). In the Web UI ([RFC 0023 §4.8](./0023-shunt-console-architecture-and-control-plane.md#48-web-console-ux-principles)), these appear as native **Virtual Keys**, **Budgets**, and **Model Pricing** pages marked with an `Instant Sync` badge rather than raw Channel 2 tables.
 - **Zero plaintext key storage or transit:** Plaintext virtual keys (`sk-shunt-...`) are displayed once at creation and stored/synced strictly as `sha256:<64-hex>` hashes.
 - **Seamless `shunt-ai` integration:** `ai-virtual-keys` and `ai-budget` read an optional `SyncedTable` handle from `BuildContext::synced_table(...)`, rebuilding a pre-indexed `ArcSwap` lookup table on delta updates while preserving exact compatibility with static `shunt.toml` keys.
 - **Complete Provider & Model Catalog UI:** Manage all 5 upstream dialects (`openai_compatible`, `anthropic`, `azure_openai`, `gemini`, `bedrock`), 17+ presets, multi-key pools, Cloud IAM bindings, BYOK passthrough, smart-routing policies (`priority`, `weighted`, `latency`, `cost`, `throughput`, `headroom`), failover rules, and cache settings.
@@ -86,7 +86,7 @@ strip_key_header = true
 
 - **Hierarchical guardrails:** An `OrgAdmin` sets org-wide hard budget caps and allowed provider lists; a `TeamLead` allocates team sub-budgets and model allowlists; a `Developer` can self-serve personal keys strictly bounded by their team's ceilings (`key.budget_usd <= team.max_key_budget_usd` and `key.allowed_models ⊆ team.allowed_models`).
 - **One-click emergency revocation:** Clicking **Revoke** sets `enabled = false` (or deletes the entry), appends a `DELETE` event to `control_events`, and propagates to all cluster nodes in ~20–50 ms—displaying live convergence confirmation (`12/12 nodes revoked`) using node heartbeat `synced_seqs`.
-- **Optional `DistributedStore` (Redis/Valkey) Bridge:** When a cluster is configured with Redis for cross-node spend enforcement, `shunt-console` can optionally connect to the same Redis cluster to display **real-time exact in-window spend** (including active pre-flight holds) and provide an audited **"Reset / Top-Up Current Window"** operator action.
+- **Optional `DistributedStore` (Redis/Valkey) Bridge *(deferred to Future Work / out of scope in v1)*:** When a cluster is configured with Redis for cross-node spend enforcement, `shunt-console` could optionally connect to the same Redis cluster to display **real-time exact in-window spend** (including active pre-flight holds) and provide an audited **"Reset / Top-Up Current Window"** operator action.
 
 ### 4.3 Provider Vault, Model Alias & Smart-Routing Studio
 
@@ -106,9 +106,9 @@ Data planes export completion telemetry via existing `otel-trace` (`gen_ai.*` at
   Pre-aggregated by `(bucket_ts, cluster_id, org_id, team_id, key_id, model_served, provider_id)` tracking `request_count`, `error_count`, `cache_hits`, `input_tokens`, `output_tokens`, `cached_tokens`, `cost_nano_usd`, `saved_cost_nano_usd`, and latency quantiles (`p50`, `p95`, `p99`).
   - Storing exact integer **`cost_nano_usd` (`i64`)** matches `shunt-ai`'s canonical nano-USD accounting ([RFC 0009](./0009-virtual-keys-budgets-and-distributed-state.md)), preventing floating-point drift across millions of requests.
 
-#### FinOps Dashboards & Alerts
+#### FinOps Dashboards & Chargeback
 - **Executive & Team Views:** Spend over time, top models/providers/teams/keys, token efficiency (prompt vs. completion vs. cached ratio), **Cache ROI** (`saved_cost_nano_usd` from exact/streaming/semantic `ai-cache`), and end-of-month burn-rate forecast.
-- **Budget & Anomaly Alerts:** Trigger Slack, PagerDuty, email, or webhook alerts on soft-limit crossing (e.g. 80%), hard-limit denials, provider failover storms, or sudden spend spikes (`>3×` rolling 7-day baseline).
+- **Budget & Anomaly Alerts *(external Slack/PagerDuty/email/webhook alerting deferred to Future Work / out of scope in v1)*:** Trigger Slack, PagerDuty, email, or webhook alerts on soft-limit crossing (e.g. 80%), hard-limit denials, provider failover storms, or sudden spend spikes (`>3×` rolling 7-day baseline).
 - **CSV / JSON Chargeback Exports:** Filtered by billing period, org, team, and `metadata` cost-center tags.
 
 ### 4.5 AI Playground & Guardrails Studio
@@ -123,14 +123,16 @@ Data planes export completion telemetry via existing `otel-trace` (`gen_ai.*` at
 
 ### 4.6 REST API Endpoints (Summary)
 
-- `GET|PUT|DELETE /api/v1/orgs/{org}/teams/{team}`
-- `GET|POST /api/v1/orgs/{org}/virtual-keys`, `GET|PATCH|DELETE /api/v1/orgs/{org}/virtual-keys/{key_id}`
+- `GET /api/v1/orgs/{org}/teams`, `GET|PUT|DELETE /api/v1/orgs/{org}/teams/{team}`
+- `GET|POST /api/v1/orgs/{org}/virtual-keys`, `GET|PUT|PATCH|DELETE /api/v1/orgs/{org}/virtual-keys/{key_id}`
 - `POST /api/v1/orgs/{org}/virtual-keys/{key_id}:rotate` (returns new plaintext secret once + sets grace expiry)
 - `POST /api/v1/orgs/{org}/virtual-keys/{key_id}:revoke` (immediate Channel 2 `DELETE`)
-- `GET|PUT|DELETE /api/v1/clusters/{cluster}/ai/{providers|models|routing|guardrails|cache}/{slug}`
-- `GET|PUT /api/v1/clusters/{cluster}/ai/pricing` (writes Channel 2 `ai.pricing`)
-- `GET /api/v1/orgs/{org}/finops/summary`, `/timeseries`, `/breakdown`, `/export.csv`
-- `POST /api/v1/clusters/{cluster}/ai/guardrails:test`
+- `GET /api/v1/clusters/{cluster}/ai/budgets`, `PUT|DELETE /api/v1/clusters/{cluster}/ai/budgets/{org|team}/{slug}` (writes Channel 2 `ai.budgets`)
+- `GET|PUT|DELETE /api/v1/clusters/{cluster}/ai/{providers|models}/{slug}`
+- `GET|PUT /api/v1/clusters/{cluster}/ai/routing` (`/{slug}`), `GET|PUT|DELETE /api/v1/clusters/{cluster}/ai/{cache|guardrails}` (`/{slug}`)
+- `GET|PUT /api/v1/clusters/{cluster}/ai/pricing` (writes Channel 2 `ai.pricing`), `PUT|DELETE /api/v1/clusters/{cluster}/ai/pricing/{model}`, `POST /api/v1/clusters/{cluster}/ai/pricing:import`
+- `GET /api/v1/orgs/{org}/finops/{summary,timeseries,breakdown,events,export.csv,export.json}`
+- `POST /api/v1/clusters/{cluster}/ai/guardrails:test`, `POST /api/v1/clusters/{cluster}/ai/playground:run`
 
 ## 5. Alternatives Considered & Rejected
 
@@ -150,6 +152,8 @@ Data planes export completion telemetry via existing `otel-trace` (`gen_ai.*` at
 
 ## 7. Future Work
 
+- **Redis/Valkey `DistributedStore` Spend Bridge:** Connect `shunt-console` to an optional Redis/Valkey cluster for real-time exact in-window spend visibility and audited window reset/top-up actions.
+- **External Budget & Anomaly Alert Connectors:** Dispatch soft-limit, hard-limit denial, failover storm, and spend spike alerts to Slack, PagerDuty, email, or external webhooks.
 - **Automated Provider Key Health Rotation:** Automatically disable failing keys in a multi-key pool and alert owners when upstream returns persistent `401`/`403`.
 - **Prompt Template & Eval Registry (Optional):** Lightweight versioned system-prompt variables and regression eval runs against model routing changes.
 - **Chargeback Integrations:** Scheduled webhook/export connectors for Stripe internal metering, Snowflake, and BigQuery.

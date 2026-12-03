@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use http::{Extensions, StatusCode};
 
 use crate::http_types::HookTiming;
+use crate::mask::HookMask;
 use crate::telemetry::{SpanHandle, SpanValue, TraceAnnotations, current_unix_nanos};
 
 /// Verified peer client TLS certificate metadata extracted during an mTLS handshake.
@@ -107,6 +108,8 @@ pub struct RequestCtx {
     /// Verified peer client certificate metadata when presented over an mTLS listener.
     pub client_cert: Option<Arc<ClientCertInfo>>,
     pub route_id: Option<String>,
+    /// Compiled hook bitmask for the matched route (used for observability waterfall metadata).
+    pub route_hook_mask: HookMask,
     /// Captured path parameters from a matched `path_template` or named-capture `path_regex` route.
     pub path_params: PathParams,
     pub attempt: usize,
@@ -126,6 +129,7 @@ impl RequestCtx {
             tls_sni,
             client_cert: None,
             route_id: None,
+            route_hook_mask: HookMask::EMPTY,
             path_params: PathParams::empty(),
             attempt: 0,
             started_at: Instant::now(),
@@ -147,6 +151,13 @@ impl RequestCtx {
     #[inline]
     pub fn with_client_cert(mut self, client_cert: Option<Arc<ClientCertInfo>>) -> Self {
         self.client_cert = client_cert;
+        self
+    }
+
+    /// Attaches the compiled [`HookMask`] for the matched route to this request context.
+    #[inline]
+    pub fn with_route_hook_mask(mut self, mask: HookMask) -> Self {
+        self.route_hook_mask = mask;
         self
     }
 

@@ -416,3 +416,206 @@ fn otlp_exporter_config_debug_redacts_headers() {
     assert!(!rendered.contains("top-secret-key"));
     assert!(rendered.contains("Authorization"));
 }
+
+#[tokio::test]
+async fn virtual_key_org_and_cache_hit_saved_cost_enrichment() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let (up_addr, up_task) = spawn_chat_mock(Arc::clone(&upstream_hits), "cached-with-org").await;
+
+    let clock = ManualClock::shared();
+    let sink = Arc::new(InMemoryTelemetrySink::new(32));
+
+    let metrics = Arc::new(PrometheusMetrics::new());
+    let ai_metrics = Arc::new(AiMetrics::new());
+    let mut reg = PluginRegistry::new();
+    register_builtin_plugins(&mut reg, metrics);
+    register_ai_plugins(&mut reg, Arc::clone(&ai_metrics));
+
+    let runtime = RuntimeRegistry::with_clock(clock);
+    let session = runtime
+        .begin_build_session_with_services(None, Some(Arc::clone(&sink) as Arc<dyn TelemetrySink>));
+
+    let otel = reg
+        .build(
+            "otel-trace",
+            &PluginConfig::new(json!({ "sample_rate": 1.0 })),
+            &session.context_for("global:otel"),
+        )
+        .unwrap();
+    let vkeys = reg
+        .build(
+            "ai-virtual-keys",
+            &PluginConfig::new(json!({
+                "keys": [{
+                    "id": "vk_acme_1",
+                    "api_key": "sk-shunt-org-test",
+                    "org": "acme",
+                    "team": "platform"
+                }]
+            })),
+            &session.context_for("route:ai:vkeys"),
+        )
+        .unwrap();
+    let router = reg
+        .build(
+            "ai-model-router",
+            &PluginConfig::new(json!({
+                "models": {
+                    "gpt-mini": [{ "provider": "openai", "upstream": "openai_up", "model": "gpt-4o-mini" }]
+                }
+            })),
+            &session.context_for("route:ai:router"),
+        )
+        .unwrap();
+    let cache = reg
+        .build(
+            "ai-cache",
+            &PluginConfig::new(json!({ "ttl_secs": 120, "scope": "global" })),
+            &session.context_for("route:ai:cache"),
+        )
+        .unwrap();
+    let budget = reg
+        .build(
+            "ai-budget",
+            &PluginConfig::new(json!({ "scope": "global", "default_limit_usd": 10.0 })),
+            &session.context_for("route:ai:budget"),
+        )
+        .unwrap();
+    let adapter = reg
+        .build(
+            "ai-provider-adapter",
+            &PluginConfig::new(json!({
+                "providers": { "openai": { "dialect": "openai_compatible" } }
+            })),
+            &session.context_for("route:ai:adapter"),
+        )
+        .unwrap();
+    let tracker = reg
+        .build(
+            "ai-usage-tracker",
+            &PluginConfig::new(json!({ "log_usage": false })),
+            &session.context_for("route:ai:tracker"),
+        )
+        .unwrap();
+
+    let snapshot = SnapshotBuilder::new(1)
+        .global_plugin(otel)
+        .upstream(UpstreamConfig::new(
+            "openai_up",
+            vec![format!("http://{up_addr}")],
+        ))
+        .route(
+            RouteSpec::new("ai", RouteMatch::prefix("/v1"), "openai_up")
+                .with_plugin(vkeys)
+                .with_plugin(router)
+                .with_plugin(cache)
+                .with_plugin(budget)
+                .with_plugin(adapter)
+                .with_plugin(tracker),
+        )
+        .build(&runtime, true)
+        .unwrap();
+    session.commit_gc();
+
+    let srv = GatewayServer::new(snapshot)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = srv.local_addr();
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let payload = serde_json::to_vec(&json!({
+        "model": "gpt-mini",
+        "temperature": 0,
+        "messages": [{ "role": "user", "content": "org saved cost test" }]
+    }))
+    .unwrap();
+
+    // 1. Miss -> computes cost_usd, sets shunt.ai.org = "acme", no saved_cost_usd
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/chat/completions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer sk-shunt-org-test")
+        .body(Full::new(Bytes::from(payload.clone())))
+        .unwrap();
+    let res1 = client.request(req1).await.unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    assert_eq!(res1.headers().get("x-shunt-cache").unwrap(), "miss");
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2. Hit -> sets shunt.ai.org = "acme", shunt.ai.saved_cost_usd > 0, no shunt.ai.cost_usd, no gen_ai.usage.*
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/v1/chat/completions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer sk-shunt-org-test")
+        .body(Full::new(Bytes::from(payload)))
+        .unwrap();
+    let res2 = client.request(req2).await.unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    assert_eq!(res2.headers().get("x-shunt-cache").unwrap(), "hit");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let spans = sink.spans();
+    assert_eq!(spans.len(), 2);
+
+    let miss_span = spans
+        .iter()
+        .find(|s| {
+            s.attributes.get("shunt.ai.cache_status") == Some(&SpanValue::String("miss".into()))
+        })
+        .expect("miss span");
+    assert_eq!(
+        miss_span.attributes.get("shunt.ai.org"),
+        Some(&SpanValue::String("acme".into()))
+    );
+    assert_eq!(
+        miss_span.attributes.get("shunt.ai.team"),
+        Some(&SpanValue::String("platform".into()))
+    );
+    assert!(miss_span.attributes.contains_key("shunt.ai.cost_usd"));
+    assert!(!miss_span.attributes.contains_key("shunt.ai.saved_cost_usd"));
+
+    let hit_span = spans
+        .iter()
+        .find(|s| {
+            s.attributes.get("shunt.ai.cache_status") == Some(&SpanValue::String("hit".into()))
+        })
+        .expect("hit span");
+    assert_eq!(
+        hit_span.attributes.get("shunt.ai.org"),
+        Some(&SpanValue::String("acme".into()))
+    );
+    assert_eq!(
+        hit_span.attributes.get("shunt.ai.team"),
+        Some(&SpanValue::String("platform".into()))
+    );
+    assert!(!hit_span.attributes.contains_key("shunt.ai.cost_usd"));
+    assert!(
+        !hit_span
+            .attributes
+            .contains_key("gen_ai.usage.input_tokens")
+    );
+    assert!(
+        !hit_span
+            .attributes
+            .contains_key("gen_ai.usage.output_tokens")
+    );
+    match hit_span.attributes.get("shunt.ai.saved_cost_usd") {
+        Some(SpanValue::Float(v)) => {
+            // gpt-4o-mini: 100 * $0.15/1M + 50 * $0.60/1M = $0.000015 + $0.000030 = $0.000045
+            assert!(
+                (*v - 0.000045).abs() < 1e-9,
+                "unexpected saved_cost_usd: {v}"
+            );
+        }
+        other => panic!("expected Float for shunt.ai.saved_cost_usd, got {other:?}"),
+    }
+
+    srv.shutdown().await;
+    up_task.abort();
+}

@@ -1,22 +1,27 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shunt_plugin_sdk::{
-    BuildContext, Bytes, Clock, Flow, HookMask, HookResult, HttpPlugin, PluginBuildError,
-    PluginConfig, PluginFactory, RequestCtx, RequestSummary, ResponseHead, StateStore, StreamFlow,
+    BuildContext, Bytes, Clock, Flow, HeaderValue, HookMask, HookResult, HttpClient, HttpPlugin,
+    HttpRequest, PluginBuildError, PluginConfig, PluginFactory, RequestCtx, RequestSummary,
+    ResponseHead, StateStore, StreamFlow, TraceContext, Uri, header,
 };
-use tracing::info;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
 
 use crate::auth::McpSessionBindingTable;
 use crate::guardrails::McpGuardrailStatsTable;
 use crate::rate_limit::McpRateLimitTable;
 use crate::router::{McpCatalogTable, McpSessionTable};
 use crate::types::{
-    McpGuardrailSummary, McpLoopBreakInfo, McpPrincipal, McpRequestMeta, canonical_json_bytes,
-    extract_mcp_response_payloads, is_sse_content_type, sha256_hex,
+    KillSwitchScope, McpEarlyRejectMeta, McpGuardrailFinding, McpGuardrailSummary,
+    McpKillSwitchHit, McpLoopBreakInfo, McpPrincipal, McpRequestMeta, canonical_json_bytes,
+    extract_mcp_response_payloads, is_sse_content_type, resolve_env_secret, sha256_hex,
 };
 
 const MCP_LATENCY_BUCKETS: &[f64] = &[
@@ -267,15 +272,150 @@ fn escape_prom(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+const DEFAULT_AUDIT_BATCH_SIZE: usize = 32;
+const DEFAULT_AUDIT_FLUSH_INTERVAL_MS: u64 = 500;
+const DEFAULT_AUDIT_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 1024;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_inspect_bytes() -> usize {
+    512 * 1024
+}
+
+fn default_audit_batch_size() -> usize {
+    DEFAULT_AUDIT_BATCH_SIZE
+}
+
+fn default_audit_flush_interval_ms() -> u64 {
+    DEFAULT_AUDIT_FLUSH_INTERVAL_MS
+}
+
+fn default_audit_timeout_ms() -> u64 {
+    DEFAULT_AUDIT_TIMEOUT_MS
+}
+
+fn default_audit_queue_capacity() -> usize {
+    DEFAULT_AUDIT_QUEUE_CAPACITY
+}
+
+/// Structured security & call audit event emitted by `mcp-telemetry` to `/ingest/v1/audit`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpAuditEvent {
+    pub schema_version: u8,
+    pub source: String,
+    pub category: String,
+    pub severity: String,
+    pub timestamp_unix_ms: u64,
+    pub request_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    pub mcp_server: String,
+    pub mcp_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_session_id: Option<String>,
+    pub mcp_outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_sha256: Option<String>,
+    pub guardrail_blocked: bool,
+    pub guardrail_redacted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardrail_findings: Vec<McpGuardrailFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_break_repeats: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_scope: Option<KillSwitchScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: u16,
+    pub duration_ms: u64,
+}
+
+/// Point-in-time HTTP audit sink counters exposed via `inspect_mcp_runtime`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct McpAuditStatsSnapshot {
+    pub events_queued: u64,
+    pub events_sent: u64,
+    pub events_dropped: u64,
+    pub events_errors: u64,
+}
+
+/// Reload-persistent atomic HTTP audit sink counters stored in `StateStore`.
+#[derive(Debug, Default)]
+pub struct McpAuditStatsTable {
+    events_queued: AtomicU64,
+    events_sent: AtomicU64,
+    events_dropped: AtomicU64,
+    events_errors: AtomicU64,
+}
+
+impl McpAuditStatsTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> McpAuditStatsSnapshot {
+        McpAuditStatsSnapshot {
+            events_queued: self.events_queued.load(Ordering::Relaxed),
+            events_sent: self.events_sent.load(Ordering::Relaxed),
+            events_dropped: self.events_dropped.load(Ordering::Relaxed),
+            events_errors: self.events_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledMcpAuditSink {
+    uri: Uri,
+    batch_size: usize,
+    flush_interval: Duration,
+    timeout: Duration,
+    tx: mpsc::Sender<McpAuditEvent>,
+    pending_rx: Arc<Mutex<Option<mpsc::Receiver<McpAuditEvent>>>>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct McpTelemetryConfig {
     /// Emit structured audit logs on `on_complete` (default: true).
+    #[serde(default = "default_true")]
     log_calls: bool,
     /// Inspect response body chunks to detect JSON-RPC `error` or MCP `result.isError: true` (default: true).
+    #[serde(default = "default_true")]
     inspect_tool_errors: bool,
     /// Maximum response bytes buffered for error inspection (default: 512 KiB).
+    #[serde(default = "default_max_inspect_bytes")]
     max_inspect_bytes: usize,
+    /// Optional HTTP audit ingest endpoint (e.g., `"/ingest/v1/audit"`, `"http(s)://..."`, or `"env:VAR"`).
+    audit_endpoint: Option<String>,
+    /// Maximum events per HTTP batch (default: 32).
+    #[serde(default = "default_audit_batch_size")]
+    batch_size: usize,
+    /// Maximum milliseconds before flushing a partial batch (default: 500).
+    #[serde(default = "default_audit_flush_interval_ms")]
+    flush_interval_ms: u64,
+    /// HTTP request timeout in milliseconds (default: 5000).
+    #[serde(default = "default_audit_timeout_ms")]
+    timeout_ms: u64,
+    /// Bounded non-blocking queue capacity (default: 1024).
+    #[serde(default = "default_audit_queue_capacity")]
+    queue_capacity: usize,
+    /// Emit HTTP audit events for all MCP calls, not only security/error events (default: false).
+    audit_all_calls: bool,
 }
 
 impl Default for McpTelemetryConfig {
@@ -283,7 +423,13 @@ impl Default for McpTelemetryConfig {
         Self {
             log_calls: true,
             inspect_tool_errors: true,
-            max_inspect_bytes: 512 * 1024,
+            max_inspect_bytes: default_max_inspect_bytes(),
+            audit_endpoint: None,
+            batch_size: DEFAULT_AUDIT_BATCH_SIZE,
+            flush_interval_ms: DEFAULT_AUDIT_FLUSH_INTERVAL_MS,
+            timeout_ms: DEFAULT_AUDIT_TIMEOUT_MS,
+            queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
+            audit_all_calls: false,
         }
     }
 }
@@ -306,6 +452,27 @@ impl McpTelemetryFactory {
     }
 }
 
+fn has_dot_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+    })
+}
+
+fn is_valid_audit_endpoint_uri(uri: &Uri) -> bool {
+    match uri.scheme_str() {
+        Some("http" | "https" | "mock") => uri.authority().is_some(),
+        None => {
+            uri.authority().is_none()
+                && (uri.path().starts_with("/ingest/v1/") || uri.path().starts_with("/cp/v1/"))
+                && !has_dot_dot_segment(uri.path())
+        }
+        Some(_) => false,
+    }
+}
+
 impl PluginFactory for McpTelemetryFactory {
     fn name(&self) -> &str {
         "mcp-telemetry"
@@ -314,24 +481,210 @@ impl PluginFactory for McpTelemetryFactory {
     fn build(
         &self,
         config: &PluginConfig,
-        _ctx: &BuildContext,
+        ctx: &BuildContext,
     ) -> Result<Arc<dyn HttpPlugin>, PluginBuildError> {
         let cfg: McpTelemetryConfig = config.deserialize(self.name())?;
+        let audit_sink = match cfg
+            .audit_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let resolved =
+                    resolve_env_secret(raw).map_err(|e| PluginBuildError::BuildFailed {
+                        plugin: self.name().to_owned(),
+                        message: format!("audit_endpoint: {e}"),
+                    })?;
+                let uri: Uri = resolved
+                    .parse()
+                    .map_err(|e| PluginBuildError::BuildFailed {
+                        plugin: self.name().to_owned(),
+                        message: format!("audit_endpoint `{resolved}` is invalid: {e}"),
+                    })?;
+                if !is_valid_audit_endpoint_uri(&uri) {
+                    return Err(PluginBuildError::BuildFailed {
+                        plugin: self.name().to_owned(),
+                        message: format!(
+                            "audit_endpoint `{resolved}` must be an http(s):// or mock:// URL, or a relative /ingest/v1/... or /cp/v1/... path"
+                        ),
+                    });
+                }
+                let (tx, rx) = mpsc::channel(cfg.queue_capacity.max(1));
+                Some(CompiledMcpAuditSink {
+                    uri,
+                    batch_size: cfg.batch_size.max(1),
+                    flush_interval: Duration::from_millis(cfg.flush_interval_ms.max(25)),
+                    timeout: Duration::from_millis(cfg.timeout_ms.max(100)),
+                    tx,
+                    pending_rx: Arc::new(Mutex::new(Some(rx))),
+                })
+            }
+            None => None,
+        };
+
+        let audit_stats = ctx
+            .state_handle()
+            .get_or_init("mcp_audit_stats", McpAuditStatsTable::new);
+
         Ok(Arc::new(McpTelemetryPlugin {
             log_calls: cfg.log_calls,
             inspect_tool_errors: cfg.inspect_tool_errors,
             max_inspect_bytes: cfg.max_inspect_bytes.max(1024),
+            audit_all_calls: cfg.audit_all_calls,
+            audit_sink,
+            http_client: ctx.http_client(),
+            audit_stats,
             metrics: Arc::clone(&self.metrics),
         }))
     }
 }
 
-/// MCP Prometheus metrics, OTLP span enrichment, and structured audit logger.
+/// MCP Prometheus metrics, OTLP span enrichment, and structured audit logger / HTTP audit sink.
 pub struct McpTelemetryPlugin {
     log_calls: bool,
     inspect_tool_errors: bool,
     max_inspect_bytes: usize,
+    audit_all_calls: bool,
+    audit_sink: Option<CompiledMcpAuditSink>,
+    http_client: Option<Arc<dyn HttpClient>>,
+    audit_stats: Arc<McpAuditStatsTable>,
     metrics: Arc<McpMetrics>,
+}
+
+impl McpTelemetryPlugin {
+    fn ensure_worker_started(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (Some(sink), Some(client)) = (&self.audit_sink, &self.http_client) else {
+            return;
+        };
+        let rx = sink
+            .pending_rx
+            .lock()
+            .expect("mcp-telemetry pending_rx poisoned")
+            .take();
+        if let Some(rx) = rx {
+            let sink_cfg = sink.clone();
+            let client = Arc::clone(client);
+            let stats = Arc::clone(&self.audit_stats);
+            handle.spawn(run_mcp_audit_worker(sink_cfg, client, rx, stats));
+        }
+    }
+
+    fn enqueue_audit_event(&self, event: McpAuditEvent) {
+        let Some(sink) = &self.audit_sink else {
+            return;
+        };
+        self.ensure_worker_started();
+        if sink.tx.try_send(event).is_ok() {
+            self.audit_stats
+                .events_queued
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.audit_stats
+                .events_dropped
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn run_mcp_audit_worker(
+    sink: CompiledMcpAuditSink,
+    client: Arc<dyn HttpClient>,
+    mut rx: mpsc::Receiver<McpAuditEvent>,
+    stats: Arc<McpAuditStatsTable>,
+) {
+    let mut batch: Vec<McpAuditEvent> = Vec::with_capacity(sink.batch_size.min(256));
+    let mut ticker = tokio::time::interval(sink.flush_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                match item {
+                    Some(ev) => {
+                        batch.push(ev);
+                        if batch.len() >= sink.batch_size {
+                            flush_mcp_audit_batch(&sink, client.as_ref(), &mut batch, &stats).await;
+                        }
+                    }
+                    None => {
+                        if !batch.is_empty() {
+                            flush_mcp_audit_batch(&sink, client.as_ref(), &mut batch, &stats).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if !batch.is_empty() {
+                    flush_mcp_audit_batch(&sink, client.as_ref(), &mut batch, &stats).await;
+                }
+            }
+        }
+    }
+}
+
+async fn flush_mcp_audit_batch(
+    sink: &CompiledMcpAuditSink,
+    client: &dyn HttpClient,
+    batch: &mut Vec<McpAuditEvent>,
+    stats: &Arc<McpAuditStatsTable>,
+) {
+    let events = std::mem::take(batch);
+    let count = events.len() as u64;
+    let body_bytes = match serde_json::to_vec(&json!({ "events": events })) {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(plugin = "mcp-telemetry", error = %err, "failed to serialize MCP audit batch");
+            stats.events_errors.fetch_add(count, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let req = HttpRequest::post(sink.uri.clone())
+        .with_header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
+        .with_timeout(sink.timeout)
+        .with_max_response_bytes(64 * 1024)
+        .with_body(body_bytes);
+
+    match client.send(req).await {
+        Ok(resp) if resp.status.is_success() => {
+            stats.events_sent.fetch_add(count, Ordering::Relaxed);
+            debug!(
+                plugin = "mcp-telemetry",
+                count,
+                status = resp.status.as_u16(),
+                "delivered MCP audit event batch"
+            );
+        }
+        Ok(resp) => {
+            stats.events_errors.fetch_add(count, Ordering::Relaxed);
+            warn!(
+                plugin = "mcp-telemetry",
+                status = resp.status.as_u16(),
+                count,
+                "MCP audit endpoint returned non-2xx status"
+            );
+        }
+        Err(err) => {
+            stats.events_errors.fetch_add(count, Ordering::Relaxed);
+            warn!(plugin = "mcp-telemetry", error = %err, count, "MCP audit batch delivery failed");
+        }
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 impl HttpPlugin for McpTelemetryPlugin {
@@ -386,13 +739,111 @@ impl HttpPlugin for McpTelemetryPlugin {
         ctx: &'a RequestCtx,
         summary: &'a RequestSummary,
     ) -> HookResult<'a, ()> {
+        let status_code = summary.status.map(|s| s.as_u16()).unwrap_or(0);
+        let duration_secs = summary.total_duration.as_secs_f64();
+        let duration_ms = summary.total_duration.as_millis() as u64;
+        let trace_id = ctx
+            .get_ext::<TraceContext>()
+            .map(TraceContext::trace_id_hex);
+
         let Some(meta) = ctx.get_ext::<McpRequestMeta>() else {
+            let Some(reject) = ctx.get_ext::<McpEarlyRejectMeta>() else {
+                return HookResult::Ready(());
+            };
+            let tool_label = reject.tool_name.as_deref().unwrap_or("-");
+            let outcome = match reject.category {
+                "mcp.kill_switch" | "mcp_auth" | "mcp_acl" => "denied",
+                _ if status_code >= 500 || summary.error.is_some() => "upstream_error",
+                _ => "jsonrpc_error",
+            };
+
+            self.metrics.record_request(
+                &reject.server,
+                &reject.method,
+                tool_label,
+                status_code,
+                duration_secs,
+            );
+            if reject.method == "tools/call" {
+                self.metrics
+                    .record_tool_call(&reject.server, tool_label, outcome);
+            }
+
+            if ctx.has_trace_collectors() {
+                ctx.annotate_str("mcp.method", &reject.method);
+                ctx.annotate_str("mcp.server", &reject.server);
+                ctx.annotate_str("mcp.outcome", outcome);
+                if let Some(ref tool) = reject.tool_name {
+                    ctx.annotate_str("mcp.tool", tool);
+                }
+                if let Some(ref sid) = reject.session_id {
+                    ctx.annotate_str("mcp.session_id", sid);
+                }
+                if let Some(ref pid) = reject.principal_id {
+                    ctx.annotate_str("mcp.principal", pid);
+                }
+                if reject.category == "mcp.kill_switch" {
+                    ctx.annotate_bool("mcp.guardrail.blocked", true);
+                }
+            }
+
+            if self.log_calls {
+                info!(
+                    request_id = summary.request_id,
+                    mcp_method = %reject.method,
+                    mcp_server = %reject.server,
+                    mcp_tool = %tool_label,
+                    mcp_principal = %reject.principal_id.as_deref().unwrap_or("-"),
+                    mcp_session = %reject.session_id.as_deref().unwrap_or("-"),
+                    mcp_outcome = %outcome,
+                    args_sha256 = "-",
+                    status = status_code,
+                    duration_ms,
+                    reason_code = %reject.reason_code,
+                    "mcp_audit"
+                );
+            }
+
+            if self.audit_sink.is_some() {
+                let severity = match reject.category {
+                    "mcp.kill_switch" => "critical",
+                    "mcp_auth" | "mcp_acl" => "high",
+                    _ => "warn",
+                };
+                self.enqueue_audit_event(McpAuditEvent {
+                    schema_version: 1,
+                    source: "mcp-telemetry".to_owned(),
+                    category: reject.category.to_owned(),
+                    severity: severity.to_owned(),
+                    timestamp_unix_ms: current_unix_ms(),
+                    request_id: summary.request_id,
+                    trace_id,
+                    route_id: summary.route_id.clone(),
+                    principal_id: reject.principal_id.clone(),
+                    team: reject.team.clone(),
+                    mcp_server: reject.server.clone(),
+                    mcp_method: reject.method.clone(),
+                    mcp_tool: reject.tool_name.clone(),
+                    mcp_session_id: reject.session_id.clone(),
+                    mcp_outcome: outcome.to_owned(),
+                    args_sha256: None,
+                    guardrail_blocked: reject.category == "mcp.kill_switch",
+                    guardrail_redacted: false,
+                    guardrail_findings: Vec::new(),
+                    loop_break_repeats: None,
+                    kill_switch_scope: reject.kill_switch_scope,
+                    kill_switch_rule_id: reject.kill_switch_rule_id.clone(),
+                    reason_code: Some(reject.reason_code.to_owned()),
+                    detail: Some(reject.detail.clone()),
+                    status: status_code,
+                    duration_ms,
+                });
+            }
+
             return HookResult::Ready(());
         };
 
-        let status_code = summary.status.map(|s| s.as_u16()).unwrap_or(0);
         let tool_label = meta.tool_name.as_deref().unwrap_or("-");
-        let duration_secs = summary.total_duration.as_secs_f64();
 
         self.metrics.record_request(
             &meta.server,
@@ -404,6 +855,7 @@ impl HttpPlugin for McpTelemetryPlugin {
 
         let guardrail = ctx.get_ext::<McpGuardrailSummary>();
         let loop_break = ctx.get_ext::<McpLoopBreakInfo>();
+        let ks_hit = ctx.get_ext::<McpKillSwitchHit>();
         let principal = ctx.get_ext::<McpPrincipal>();
 
         let mut outcome = "ok";
@@ -470,11 +922,15 @@ impl HttpPlugin for McpTelemetryPlugin {
             }
         }
 
-        if self.log_calls {
-            let args_sha256 = meta
-                .arguments
+        let args_sha256 = if self.log_calls || self.audit_sink.is_some() {
+            meta.arguments
                 .as_ref()
-                .map(|a| sha256_hex(&canonical_json_bytes(a)));
+                .map(|a| sha256_hex(&canonical_json_bytes(a)))
+        } else {
+            None
+        };
+
+        if self.log_calls {
             info!(
                 request_id = summary.request_id,
                 mcp_method = %meta.method,
@@ -485,9 +941,119 @@ impl HttpPlugin for McpTelemetryPlugin {
                 mcp_outcome = %outcome,
                 args_sha256 = %args_sha256.as_deref().unwrap_or("-"),
                 status = status_code,
-                duration_ms = summary.total_duration.as_millis() as u64,
+                duration_ms,
                 "mcp_audit"
             );
+        }
+
+        if self.audit_sink.is_some() {
+            let has_guardrail_activity =
+                guardrail.is_some_and(|g| g.blocked || g.redacted || !g.findings.is_empty());
+            let is_security_or_error = loop_break.is_some()
+                || ks_hit.is_some()
+                || has_guardrail_activity
+                || status_code >= 400
+                || summary.error.is_some()
+                || outcome != "ok";
+
+            if self.audit_all_calls || is_security_or_error {
+                let ks_finding =
+                    guardrail.and_then(|g| g.findings.iter().find(|f| f.detector == "kill_switch"));
+                let (category, severity, reason_code, detail) = if ks_finding.is_some()
+                    || ks_hit.is_some()
+                {
+                    (
+                        "mcp.kill_switch",
+                        "critical",
+                        Some("kill_switch".to_owned()),
+                        ks_finding
+                            .map(|ks| ks.detail.clone())
+                            .or_else(|| summary.error.clone()),
+                    )
+                } else if let Some(lb) = loop_break {
+                    (
+                        "mcp_rate_limit",
+                        "high",
+                        Some("loop_breaker".to_owned()),
+                        Some(format!(
+                            "loop breaker tripped on `{}` after {} repeats",
+                            lb.tool, lb.repeats
+                        )),
+                    )
+                } else if status_code == 429 {
+                    (
+                        "mcp_rate_limit",
+                        "warn",
+                        Some("rate_limited".to_owned()),
+                        summary.error.clone(),
+                    )
+                } else if let Some(g) = guardrail.filter(|g| g.blocked) {
+                    let first = g
+                        .findings
+                        .iter()
+                        .find(|f| f.action == "block" || f.action == "approval_required");
+                    (
+                        "mcp_guardrails",
+                        "high",
+                        first.map(|f| f.detector.clone()),
+                        first.map(|f| f.detail.clone()),
+                    )
+                } else if let Some(g) = guardrail.filter(|g| g.redacted || !g.findings.is_empty()) {
+                    let sev = if g.redacted { "warn" } else { "info" };
+                    let first = g.findings.first();
+                    (
+                        "mcp_guardrails",
+                        sev,
+                        first.map(|f| f.detector.clone()),
+                        first.map(|f| f.detail.clone()),
+                    )
+                } else if status_code == 401 || status_code == 403 {
+                    (
+                        "mcp_auth",
+                        "high",
+                        Some("denied".to_owned()),
+                        summary.error.clone(),
+                    )
+                } else if outcome != "ok" || status_code >= 400 || summary.error.is_some() {
+                    (
+                        "mcp_call",
+                        "warn",
+                        Some(outcome.to_owned()),
+                        summary.error.clone(),
+                    )
+                } else {
+                    ("mcp_call", "info", None, None)
+                };
+
+                self.enqueue_audit_event(McpAuditEvent {
+                    schema_version: 1,
+                    source: "mcp-telemetry".to_owned(),
+                    category: category.to_owned(),
+                    severity: severity.to_owned(),
+                    timestamp_unix_ms: current_unix_ms(),
+                    request_id: summary.request_id,
+                    trace_id,
+                    route_id: summary.route_id.clone(),
+                    principal_id: principal.map(|p| p.id.clone()),
+                    team: principal.and_then(|p| p.team.clone()),
+                    mcp_server: meta.server.clone(),
+                    mcp_method: meta.method.clone(),
+                    mcp_tool: meta.tool_name.clone(),
+                    mcp_session_id: meta.session_id.clone(),
+                    mcp_outcome: outcome.to_owned(),
+                    args_sha256,
+                    guardrail_blocked: guardrail.is_some_and(|g| g.blocked),
+                    guardrail_redacted: guardrail.is_some_and(|g| g.redacted),
+                    guardrail_findings: guardrail.map(|g| g.findings.clone()).unwrap_or_default(),
+                    loop_break_repeats: loop_break.map(|lb| lb.repeats),
+                    kill_switch_scope: ks_hit.map(|k| k.scope),
+                    kill_switch_rule_id: ks_hit.and_then(|k| k.rule_id.clone()),
+                    reason_code,
+                    detail,
+                    status: status_code,
+                    duration_ms,
+                });
+            }
         }
 
         HookResult::Ready(())
@@ -537,6 +1103,14 @@ pub fn inspect_mcp_runtime(metrics: &McpMetrics, state: &StateStore, clock: &dyn
         }));
     }
 
+    let mut audit = Vec::new();
+    for (scope, _, table) in state.collect_by_type::<McpAuditStatsTable>() {
+        audit.push(json!({
+            "scope": scope,
+            "stats": table.snapshot(),
+        }));
+    }
+
     json!({
         "metrics": metrics_snap,
         "sessions": {
@@ -550,5 +1124,361 @@ pub fn inspect_mcp_runtime(metrics: &McpMetrics, state: &StateStore, clock: &dyn
         },
         "guardrails": guardrails,
         "rate_limits": rate_limits,
+        "audit": audit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
+    use std::sync::RwLock;
+
+    use shunt_plugin_sdk::{
+        BoxFuture, HttpClientError, HttpResponse, InMemoryTelemetrySink, SpanHandle, SpanKind,
+        SpanValue, StatusCode, TelemetrySink, TraceAnnotations, TraceContext, current_unix_nanos,
+    };
+
+    use super::*;
+    use crate::types::KillSwitchScope;
+
+    #[derive(Debug, Default)]
+    struct MockAuditHttpClient {
+        requests: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl HttpClient for MockAuditHttpClient {
+        fn send<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> BoxFuture<'a, Result<HttpResponse, HttpClientError>> {
+            Box::pin(async move {
+                let uri = request.uri.to_string();
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                self.requests.lock().unwrap().push((uri, body));
+                Ok(HttpResponse {
+                    status: StatusCode::ACCEPTED,
+                    headers: shunt_plugin_sdk::HeaderMap::new(),
+                    body: Bytes::from_static(br#"{"ok":true}"#),
+                })
+            })
+        }
+    }
+
+    fn test_summary(request_id: u64, status: StatusCode) -> RequestSummary {
+        RequestSummary {
+            request_id,
+            route_id: Some("mcp_route".to_owned()),
+            upstream: Some("mcp_up".to_owned()),
+            endpoint: Some("http://127.0.0.1:8080/mcp".to_owned()),
+            status: Some(status),
+            attempts: 1,
+            request_bytes: 128,
+            response_bytes: 64,
+            ttfb: Some(Duration::from_millis(2)),
+            total_duration: Duration::from_millis(5),
+            error: None,
+            aborted_mid_stream: false,
+            hook_timings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_telemetry_http_audit_sink_batches_security_and_early_reject_events() {
+        let client = Arc::new(MockAuditHttpClient::default());
+        let store = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let build_ctx = BuildContext::new("route:mcp:mcp-telemetry", Arc::clone(&store), touched)
+            .with_http_client(Some(Arc::clone(&client) as Arc<dyn HttpClient>));
+
+        let factory = McpTelemetryFactory::new(Arc::new(McpMetrics::new()));
+        let plugin = factory
+            .build(
+                &PluginConfig::new(json!({
+                    "log_calls": false,
+                    "inspect_tool_errors": true,
+                    "audit_endpoint": "/ingest/v1/audit",
+                    "batch_size": 2,
+                    "flush_interval_ms": 50,
+                    "audit_all_calls": false
+                })),
+                &build_ctx,
+            )
+            .unwrap();
+
+        let addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+
+        // 1. Normal ok call: NOT emitted when audit_all_calls = false
+        let mut ok_ctx = RequestCtx::new(1, addr, None);
+        ok_ctx.route_id = Some("mcp_route".to_owned());
+        ok_ctx.insert_ext(McpRequestMeta {
+            jsonrpc_id: Some(json!(1)),
+            method: "tools/list".to_owned(),
+            is_notification: false,
+            server: "github".to_owned(),
+            upstream: Some("gh".to_owned()),
+            tool_name: None,
+            backend_tool_name: None,
+            resource_uri: None,
+            prompt_name: None,
+            backend_prompt_name: None,
+            arguments: None,
+            session_id: Some("sess-ok".to_owned()),
+            protocol_version: None,
+            approved: false,
+            handled_locally: true,
+        });
+        plugin.on_complete(&ok_ctx, &test_summary(1, StatusCode::OK));
+
+        // 2. Blocked guardrail call: MUST emit even with audit_all_calls = false
+        let mut gr_ctx = RequestCtx::new(2, addr, None);
+        gr_ctx.route_id = Some("mcp_route".to_owned());
+        gr_ctx.insert_ext(TraceContext::new_root(true));
+        gr_ctx.insert_ext(McpPrincipal {
+            id: "agent-1".to_owned(),
+            team: Some("platform".to_owned()),
+            ..Default::default()
+        });
+        gr_ctx.insert_ext(McpRequestMeta {
+            jsonrpc_id: Some(json!(2)),
+            method: "tools/call".to_owned(),
+            is_notification: false,
+            server: "github".to_owned(),
+            upstream: Some("gh".to_owned()),
+            tool_name: Some("github__delete_repo".to_owned()),
+            backend_tool_name: Some("delete_repo".to_owned()),
+            resource_uri: None,
+            prompt_name: None,
+            backend_prompt_name: None,
+            arguments: Some(json!({"repo": "acme/core"})),
+            session_id: Some("sess-1".to_owned()),
+            protocol_version: None,
+            approved: false,
+            handled_locally: false,
+        });
+        gr_ctx.insert_ext(McpGuardrailSummary {
+            blocked: true,
+            redacted: false,
+            findings: vec![McpGuardrailFinding {
+                direction: "request".to_owned(),
+                detector: "tool_policy".to_owned(),
+                action: "block".to_owned(),
+                detail: "tool denied".to_owned(),
+            }],
+        });
+        plugin.on_complete(&gr_ctx, &test_summary(2, StatusCode::FORBIDDEN));
+
+        // 3. Early kill-switch rejection before McpRequestMeta exists: MUST emit + enrich span/annotations
+        let sink = Arc::new(InMemoryTelemetrySink::new(8));
+        let mut ks_ctx = RequestCtx::new(3, addr, None);
+        ks_ctx.route_id = Some("mcp_route".to_owned());
+        let tc = TraceContext::new_root(true);
+        let span = SpanHandle::start(
+            &tc,
+            "POST /mcp",
+            SpanKind::Server,
+            current_unix_nanos(),
+            Arc::clone(&sink) as Arc<dyn TelemetrySink>,
+        );
+        ks_ctx.insert_ext(tc);
+        ks_ctx.insert_ext(span);
+        ks_ctx.insert_ext(TraceAnnotations::new());
+        ks_ctx.insert_ext(McpEarlyRejectMeta {
+            category: "mcp.kill_switch",
+            reason_code: "kill_switch",
+            detail: "MCP access halted by kill-switch: compromised agent".to_owned(),
+            method: "POST".to_owned(),
+            server: "-".to_owned(),
+            tool_name: None,
+            principal_id: Some("agent-1".to_owned()),
+            team: Some("platform".to_owned()),
+            session_id: Some("sess-ks".to_owned()),
+            kill_switch_scope: Some(KillSwitchScope::Principal),
+            kill_switch_rule_id: Some("ks-rule-1".to_owned()),
+        });
+        plugin.on_complete(&ks_ctx, &test_summary(3, StatusCode::FORBIDDEN));
+        let ann = ks_ctx.get_ext::<TraceAnnotations>().unwrap().snapshot();
+        assert_eq!(
+            ann.get("mcp.outcome"),
+            Some(&SpanValue::String("denied".to_owned()))
+        );
+        assert_eq!(
+            ann.get("mcp.principal"),
+            Some(&SpanValue::String("agent-1".to_owned()))
+        );
+        assert_eq!(
+            ann.get("mcp.guardrail.blocked"),
+            Some(&SpanValue::Bool(true))
+        );
+
+        // 4. Guardrails-enforced kill-switch (McpRequestMeta + McpKillSwitchHit, early_reject = None)
+        let mut ks_gr_ctx = RequestCtx::new(4, addr, None);
+        ks_gr_ctx.route_id = Some("mcp_route".to_owned());
+        ks_gr_ctx.insert_ext(McpPrincipal {
+            id: "agent-1".to_owned(),
+            team: Some("platform".to_owned()),
+            ..Default::default()
+        });
+        ks_gr_ctx.insert_ext(McpRequestMeta {
+            jsonrpc_id: Some(json!(4)),
+            method: "tools/call".to_owned(),
+            is_notification: false,
+            server: "github".to_owned(),
+            upstream: Some("gh".to_owned()),
+            tool_name: Some("github__danger".to_owned()),
+            backend_tool_name: Some("danger".to_owned()),
+            resource_uri: None,
+            prompt_name: None,
+            backend_prompt_name: None,
+            arguments: Some(json!({})),
+            session_id: Some("sess-ks".to_owned()),
+            protocol_version: None,
+            approved: false,
+            handled_locally: false,
+        });
+        ks_gr_ctx.insert_ext(McpKillSwitchHit {
+            scope: KillSwitchScope::Tool,
+            rule_id: Some("ks-tool-unit".to_owned()),
+        });
+        ks_gr_ctx.insert_ext(McpGuardrailSummary {
+            blocked: true,
+            redacted: false,
+            findings: vec![McpGuardrailFinding {
+                direction: "request".to_owned(),
+                detector: "kill_switch".to_owned(),
+                action: "block".to_owned(),
+                detail: "tool halted".to_owned(),
+            }],
+        });
+        plugin.on_complete(&ks_gr_ctx, &test_summary(4, StatusCode::FORBIDDEN));
+
+        // Wait briefly for the batches (2 + 1) to flush
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let reqs = client.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, "/ingest/v1/audit");
+        let events = reqs[0].1["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+
+        assert_eq!(events[0]["source"], "mcp-telemetry");
+        assert_eq!(events[0]["category"], "mcp_guardrails");
+        assert_eq!(events[0]["severity"], "high");
+        assert_eq!(events[0]["mcp_outcome"], "blocked");
+        assert_eq!(events[0]["mcp_tool"], "github__delete_repo");
+        assert_eq!(events[0]["principal_id"], "agent-1");
+        assert_eq!(events[0]["team"], "platform");
+        assert!(events[0]["args_sha256"].as_str().unwrap().len() == 64);
+        assert_eq!(events[0]["guardrail_blocked"], true);
+
+        assert_eq!(events[1]["category"], "mcp.kill_switch");
+        assert_eq!(events[1]["severity"], "critical");
+        assert_eq!(events[1]["kill_switch_scope"], "principal");
+        assert_eq!(events[1]["kill_switch_rule_id"], "ks-rule-1");
+        assert_eq!(events[1]["reason_code"], "kill_switch");
+
+        let events_b2 = reqs[1].1["events"].as_array().unwrap();
+        assert_eq!(events_b2.len(), 1);
+        assert_eq!(events_b2[0]["category"], "mcp.kill_switch");
+        assert_eq!(events_b2[0]["severity"], "critical");
+        assert_eq!(events_b2[0]["mcp_outcome"], "blocked");
+        assert_eq!(events_b2[0]["kill_switch_scope"], "tool");
+        assert_eq!(events_b2[0]["kill_switch_rule_id"], "ks-tool-unit");
+        assert_eq!(events_b2[0]["reason_code"], "kill_switch");
+
+        let stats = store.collect_by_type::<McpAuditStatsTable>()[0]
+            .2
+            .snapshot();
+        assert_eq!(stats.events_queued, 3);
+        assert_eq!(stats.events_sent, 3);
+        assert_eq!(stats.events_dropped, 0);
+    }
+
+    #[test]
+    fn mcp_telemetry_validates_audit_endpoint_and_drops_on_full_queue() {
+        let store = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let build_ctx = BuildContext::new("route:mcp:mcp-telemetry", Arc::clone(&store), touched);
+        let factory = McpTelemetryFactory::new(Arc::new(McpMetrics::new()));
+
+        // Reject invalid relative path, path-traversal segments, and unsupported schemes
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "audit_endpoint": "/other/audit" })),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "audit_endpoint": "/ingest/v1/../api/v1/secrets" })),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "audit_endpoint": "/cp/v1/%2e%2e/api/v1/secrets" })),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "audit_endpoint": "ftp://example.com/audit" })),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+
+        // Build outside Tokio with audit_all_calls = true and queue_capacity = 2
+        let plugin = factory
+            .build(
+                &PluginConfig::new(json!({
+                    "log_calls": false,
+                    "audit_endpoint": "https://audit.example.com/ingest/v1/audit",
+                    "queue_capacity": 2,
+                    "audit_all_calls": true
+                })),
+                &build_ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            plugin.hook_mask(),
+            HookMask::ON_RESPONSE_HEADERS | HookMask::RESPONSE_BODY_STREAM | HookMask::ON_COMPLETE
+        );
+
+        let addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        for id in 1..=3 {
+            let mut ctx = RequestCtx::new(id, addr, None);
+            ctx.insert_ext(McpRequestMeta {
+                jsonrpc_id: Some(json!(id)),
+                method: "ping".to_owned(),
+                is_notification: false,
+                server: "github".to_owned(),
+                upstream: None,
+                tool_name: None,
+                backend_tool_name: None,
+                resource_uri: None,
+                prompt_name: None,
+                backend_prompt_name: None,
+                arguments: None,
+                session_id: None,
+                protocol_version: None,
+                approved: false,
+                handled_locally: true,
+            });
+            plugin.on_complete(&ctx, &test_summary(id, StatusCode::OK));
+        }
+
+        let stats = store.collect_by_type::<McpAuditStatsTable>()[0]
+            .2
+            .snapshot();
+        assert_eq!(stats.events_queued, 2);
+        assert_eq!(stats.events_dropped, 1);
+    }
 }

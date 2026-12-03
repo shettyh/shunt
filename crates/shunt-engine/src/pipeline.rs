@@ -43,6 +43,7 @@ pub async fn execute_request(
     };
 
     ctx.route_id = Some(route.id.clone());
+    ctx.route_hook_mask = route.hook_mask;
     if !route.hook_mask.is_empty() && route.matcher.path.has_params() {
         ctx.path_params = route.matcher.path.extract_params(req.uri().path());
     }
@@ -911,11 +912,15 @@ pub async fn execute_request(
                     if !plugin.hook_mask().contains(HookMask::RESPONSE_BODY_STREAM) {
                         continue;
                     }
-                    match run_hook_isolated(|| {
+                    let start = ctx.trace_enabled.then(Instant::now);
+                    let chunk_res = run_hook_isolated(|| {
                         plugin.on_response_body_chunk(&mut ctx, &mut inspected_body, false)
                     })
-                    .await
-                    {
+                    .await;
+                    if let Some(s) = start {
+                        ctx.record_timing(plugin.name(), "on_response_body_chunk", s.elapsed());
+                    }
+                    match chunk_res {
                         Ok(StreamFlow::Continue) => {}
                         Ok(StreamFlow::Abort(reason)) => {
                             aborted_mid_stream = true;
@@ -938,11 +943,15 @@ pub async fn execute_request(
                         if !plugin.hook_mask().contains(HookMask::RESPONSE_BODY_STREAM) {
                             continue;
                         }
-                        match run_hook_isolated(|| {
+                        let start = ctx.trace_enabled.then(Instant::now);
+                        let chunk_res = run_hook_isolated(|| {
                             plugin.on_response_body_chunk(&mut ctx, &mut flush, true)
                         })
-                        .await
-                        {
+                        .await;
+                        if let Some(s) = start {
+                            ctx.record_timing(plugin.name(), "on_response_body_chunk", s.elapsed());
+                        }
+                        match chunk_res {
                             Ok(StreamFlow::Continue) => {}
                             Ok(StreamFlow::Abort(reason)) => {
                                 aborted_mid_stream = true;

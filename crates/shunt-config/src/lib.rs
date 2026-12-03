@@ -3,12 +3,15 @@
 
 pub mod admin;
 pub mod compiler;
+pub mod control_plane;
 pub mod error;
 pub mod inspector;
 pub mod ir;
 pub mod k8s;
 pub mod provider;
 pub mod reloader;
+pub mod schema_registry;
+pub mod simulate;
 #[cfg(feature = "admin-ui")]
 pub mod ui;
 pub mod verify;
@@ -17,6 +20,13 @@ pub use admin::{AdminHandle, AdminServer, MetricsRenderer, StatusProvider, ui_fe
 pub use compiler::{
     CompiledBundle, PluginInspect, RouteGroupInspect, RouteInspect, RoutePluginInspect,
     SnapshotCompiler, SnapshotInspect, UpstreamInspect,
+};
+pub use control_plane::{
+    ControlPlaneClientConfig, ControlPlaneConfigProvider, ControlPlaneSyncHandle,
+    HeartbeatStatusProvider, NodeHeartbeatRequest, NodeRegisterRequest, NodeRegisterResponse,
+    SseFrame, SseParser, StateDeltaEvent, StateFullSyncEvent, TopologyBundleResponse,
+    TopologyRevisionEvent, parse_cache_key_32, parse_node_labels, start_control_plane_sync,
+    verify_bundle_integrity,
 };
 pub use error::ConfigError;
 pub use inspector::{
@@ -40,6 +50,11 @@ pub use k8s::{
 };
 pub use provider::{ConfigProvider, FileConfigProvider, InlineConfigProvider, LoadedConfig};
 pub use reloader::{ConfigWatcherHandle, ReloadController, start_file_watcher};
+pub use schema_registry::{PluginDescriptor, PluginPack, PluginSchemaRegistry};
+pub use simulate::{
+    SimulateInput, SimulateOutput, SimulateShadowWarning, SimulatedPluginStep, simulate_request,
+    simulate_request_with_registry,
+};
 pub use verify::{
     RoutePolicy, Severity, VerifyDiagnostic, VerifyPolicy, VerifyReport, load_policy_file,
     route_subsumes, verify_bundle,

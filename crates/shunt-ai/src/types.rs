@@ -654,6 +654,7 @@ pub struct AiUsageReport {
     pub request_id: u64,
     pub route_id: Option<String>,
     pub key_id: Option<String>,
+    pub org: Option<String>,
     pub team: Option<String>,
     pub provider: String,
     pub upstream: Option<String>,

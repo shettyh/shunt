@@ -19,7 +19,7 @@ use crate::error::ConfigError;
 use crate::ir::{
     ActiveHealthCheckIr, ActiveProbeKindIr, ClientAuthModeIr, GatewayConfig, PluginAttachment,
     ResolvedRoute, ServerTlsConfig, StateBackendKind, StateConfig, TelemetryBackendKind,
-    TelemetryConfig, UpstreamIr, redact_secrets,
+    TelemetryConfig, UpstreamIr, is_valid_telemetry_endpoint, redact_secrets,
 };
 use crate::provider::LoadedConfig;
 
@@ -425,10 +425,9 @@ fn compile_telemetry_config(
             "telemetry.endpoint: invalid URI `{resolved_endpoint}`: {e}"
         )])
     })?;
-    let scheme = uri.scheme_str().unwrap_or("");
-    if (scheme != "http" && scheme != "https") || uri.authority().is_none() {
+    if !is_valid_telemetry_endpoint(&uri) {
         return Err(ConfigError::Validation(vec![format!(
-            "telemetry.endpoint: `{resolved_endpoint}` must be a valid http:// or https:// URL"
+            "telemetry.endpoint: `{resolved_endpoint}` must be a valid http(s):// URL or relative /ingest/v1/... or /cp/v1/... path"
         )]));
     }
 

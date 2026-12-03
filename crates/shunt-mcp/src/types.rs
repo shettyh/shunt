@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use shunt_plugin_sdk::{
-    BufferedResponse, Bytes, HeaderMap, HeaderName, HeaderValue, StatusCode, header,
+    BufferedResponse, Bytes, HeaderMap, HeaderName, HeaderValue, StatusCode, SyncedTableSnapshot,
+    header,
 };
+use tracing::warn;
 
 /// Standard MCP Streamable HTTP session identifier header.
 pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
@@ -29,6 +31,7 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 // Shunt MCP gateway application error codes (reserved server error range -32000..-32099)
 pub const MCP_ERR_UNAUTHORIZED: i64 = -32001;
 pub const MCP_ERR_FORBIDDEN: i64 = -32003;
+pub const MCP_ERR_APPROVAL_UNAVAILABLE_OR_PENDING: i64 = -32004;
 pub const MCP_ERR_RATE_LIMITED: i64 = -32029;
 pub const MCP_ERR_GUARDRAIL_BLOCKED: i64 = -32030;
 pub const MCP_ERR_APPROVAL_REQUIRED: i64 = -32031;
@@ -218,7 +221,8 @@ fn parse_single_object(obj: Map<String, Value>) -> Result<McpParsedRequest, McpP
 }
 
 /// Authenticated agent / client identity and ACL policy attached by `mcp-auth`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct McpPrincipal {
     /// Stable principal identifier (virtual key ID, JWT `sub`, mTLS `CN`, etc.).
     pub id: String,
@@ -232,6 +236,8 @@ pub struct McpPrincipal {
     pub allowed_tools: Vec<String>,
     /// Denied tool globs (always takes precedence over `allowed_tools`).
     pub denied_tools: Vec<String>,
+    /// Tool globs hidden from `tools/list` responses (least-privilege discovery).
+    pub hidden_tools: Vec<String>,
     /// Allowed resource URI globs (empty = all allowed).
     pub allowed_resources: Vec<String>,
     /// Allowed prompt globs (empty = all allowed).
@@ -286,6 +292,19 @@ impl McpPrincipal {
             .any(|pat| glob_match(pat, namespaced) || raw.is_some_and(|r| glob_match(pat, r)))
     }
 
+    /// Checks whether a tool should be exposed in `tools/list` responses.
+    /// Returns `false` if any `hidden_tools` glob matches or if [`Self::allows_tool`] is `false`.
+    pub fn allows_tool_in_list(&self, namespaced: &str, raw: Option<&str>) -> bool {
+        let is_hidden = self
+            .hidden_tools
+            .iter()
+            .any(|pat| glob_match(pat, namespaced) || raw.is_some_and(|r| glob_match(pat, r)));
+        if is_hidden {
+            return false;
+        }
+        self.allows_tool(namespaced, raw)
+    }
+
     pub fn allows_resource(&self, uri: &str) -> bool {
         self.allowed_resources.is_empty()
             || self
@@ -301,6 +320,98 @@ impl McpPrincipal {
                 .iter()
                 .any(|pat| glob_match(pat, namespaced) || raw.is_some_and(|r| glob_match(pat, r)))
     }
+}
+
+/// Scope targeted by a Channel 2 [`KillSwitchRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchScope {
+    Principal,
+    Session,
+    Server,
+    Tool,
+}
+
+/// Emergency containment rule synced via Channel 2 (`mcp.kill_switch`) and enforced
+/// in both `mcp-auth` (`principal`, `session`) and `mcp-guardrails` (all 4 scopes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillSwitchRule {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub scope: KillSwitchScope,
+    pub target: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_expires_at")]
+    pub expires_at: Option<u64>,
+}
+
+impl KillSwitchRule {
+    /// Returns `true` if `expires_at` is set and `now_unix_secs >= expires_at`.
+    pub fn is_expired(&self, now_unix_secs: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now_unix_secs >= exp)
+    }
+}
+
+/// Compiles Channel 2 `mcp.kill_switch` table entries into active [`KillSwitchRule`] values.
+pub fn compile_kill_switches(snapshot: &SyncedTableSnapshot) -> Vec<KillSwitchRule> {
+    let mut rules = Vec::with_capacity(snapshot.len());
+    for (item_key, raw_val) in snapshot.iter() {
+        match serde_json::from_value::<KillSwitchRule>((**raw_val).clone()) {
+            Ok(mut rule) => {
+                let target = rule.target.trim().to_owned();
+                if target.is_empty() {
+                    continue;
+                }
+                rule.target = target;
+                if rule.id.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                    rule.id = Some(item_key.to_string());
+                }
+                rules.push(rule);
+            }
+            Err(err) => {
+                warn!(key = %item_key, error = %err, "ignoring malformed synced mcp.kill_switch entry");
+            }
+        }
+    }
+    rules.sort_by(|a, b| a.id.cmp(&b.id));
+    rules
+}
+
+/// Finds the first non-expired [`KillSwitchRule`] matching the request context at `now_unix_secs`.
+pub fn match_kill_switch<'a>(
+    rules: &'a [KillSwitchRule],
+    now_unix_secs: u64,
+    principal_id: Option<&str>,
+    session_id: Option<&str>,
+    server: Option<&str>,
+    tool_full: Option<&str>,
+    tool_raw: Option<&str>,
+) -> Option<&'a KillSwitchRule> {
+    for rule in rules {
+        if rule.is_expired(now_unix_secs) {
+            continue;
+        }
+        let target = rule.target.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let hit = match rule.scope {
+            KillSwitchScope::Principal => principal_id.is_some_and(|pid| glob_match(target, pid)),
+            KillSwitchScope::Session => session_id.is_some_and(|sid| glob_match(target, sid)),
+            KillSwitchScope::Server => server.is_some_and(|srv| glob_match(target, srv)),
+            KillSwitchScope::Tool => {
+                tool_full.is_some_and(|tf| glob_match(target, tf))
+                    || tool_raw.is_some_and(|tr| glob_match(target, tr))
+            }
+        };
+        if hit {
+            return Some(rule);
+        }
+    }
+    None
 }
 
 /// Shared per-request MCP metadata populated by `mcp-router` and read by
@@ -361,6 +472,48 @@ pub struct McpGuardrailSummary {
 pub struct McpLoopBreakInfo {
     pub tool: String,
     pub repeats: u64,
+}
+
+/// Kill-switch match metadata attached to `RequestCtx` when `mcp-guardrails` enforces
+/// a [`KillSwitchRule`] (e.g., `Server` or `Tool` scope after `McpRequestMeta` is populated).
+#[derive(Debug, Clone)]
+pub struct McpKillSwitchHit {
+    /// Matched [`KillSwitchRule`] scope (`principal`, `session`, `server`, or `tool`).
+    pub scope: KillSwitchScope,
+    /// Matched [`KillSwitchRule`] ID, if configured.
+    pub rule_id: Option<String>,
+}
+
+/// Early rejection metadata attached to `RequestCtx` when `mcp-auth` or `mcp-router`
+/// short-circuits a request before [`McpRequestMeta`] is inserted.
+///
+/// Consumed by `mcp-telemetry` on `on_complete` so security rejections (invalid/disabled
+/// keys, kill-switch blocks, session hijacks, ACL denials) still emit Prometheus metrics,
+/// OTLP/Inspector attributes, structured logs, and HTTP security audit events.
+#[derive(Debug, Clone)]
+pub struct McpEarlyRejectMeta {
+    /// Audit category (`"mcp.kill_switch"`, `"mcp_auth"`, `"mcp_acl"`, or `"mcp_protocol"`).
+    pub category: &'static str,
+    /// Stable machine-readable reason code (e.g., `"missing_credentials"`, `"kill_switch"`, `"acl_tool_denied"`).
+    pub reason_code: &'static str,
+    /// Human-readable rejection detail.
+    pub detail: String,
+    /// JSON-RPC or HTTP method if known.
+    pub method: String,
+    /// Logical MCP server name if known (defaults to `"-"` or `"gateway"`).
+    pub server: String,
+    /// Tool name if known.
+    pub tool_name: Option<String>,
+    /// Authenticated or claimed principal ID if known.
+    pub principal_id: Option<String>,
+    /// Principal team if known.
+    pub team: Option<String>,
+    /// Incoming `Mcp-Session-Id` header if present.
+    pub session_id: Option<String>,
+    /// Matched [`KillSwitchRule`] scope when `category == "mcp.kill_switch"`.
+    pub kill_switch_scope: Option<KillSwitchScope>,
+    /// Matched [`KillSwitchRule`] ID when `category == "mcp.kill_switch"`.
+    pub kill_switch_rule_id: Option<String>,
 }
 
 /// Upstream server authentication strategy for backend MCP servers.
@@ -569,6 +722,168 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Computes `"sha256:<64-lowercase-hex>"` over [`canonical_json_bytes`].
+pub fn canonical_args_sha256(value: &Value) -> String {
+    format!("sha256:{}", sha256_hex(&canonical_json_bytes(value)))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExpiresAtWire {
+    UnixSecs(u64),
+    Rfc3339(String),
+}
+
+pub(crate) fn deserialize_optional_expires_at<'de, D>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<ExpiresAtWire>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(ExpiresAtWire::UnixSecs(secs)) => Ok(Some(secs)),
+        Some(ExpiresAtWire::Rfc3339(raw)) => {
+            if raw.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_rfc3339_utc_secs(&raw)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
+/// Parses an RFC 3339 / ISO-8601 timestamp (e.g. `"2026-11-22T12:34:56Z"`,
+/// `"2026-11-22T12:34:56.789Z"`, or `"2026-11-22T18:04:56+05:30"`) into UTC Unix seconds.
+pub fn parse_rfc3339_utc_secs(input: &str) -> Result<u64, String> {
+    let s = input.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return Err(format!("invalid RFC 3339 timestamp `{input}`: too short"));
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return Err(format!(
+            "invalid RFC 3339 timestamp `{input}`: unexpected separators"
+        ));
+    }
+
+    let year = parse_ascii_digits::<i64>(&b[0..4])?;
+    let month = parse_ascii_digits::<u32>(&b[5..7])?;
+    let day = parse_ascii_digits::<u32>(&b[8..10])?;
+    let hour = parse_ascii_digits::<u32>(&b[11..13])?;
+    let minute = parse_ascii_digits::<u32>(&b[14..16])?;
+    let second = parse_ascii_digits::<u32>(&b[17..19])?;
+
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err(format!(
+            "invalid RFC 3339 timestamp `{input}`: date/time field out of range"
+        ));
+    }
+
+    let mut pos = 19;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return Err(format!(
+                "invalid RFC 3339 timestamp `{input}`: empty fractional seconds"
+            ));
+        }
+    }
+
+    let offset_secs: i64 = match b.get(pos) {
+        Some(b'Z' | b'z') if pos + 1 == b.len() => 0,
+        Some(sign @ (b'+' | b'-')) if pos + 6 == b.len() && b[pos + 3] == b':' => {
+            let oh = parse_ascii_digits::<i64>(&b[pos + 1..pos + 3])?;
+            let om = parse_ascii_digits::<i64>(&b[pos + 4..pos + 6])?;
+            if oh > 23 || om > 59 {
+                return Err(format!(
+                    "invalid RFC 3339 timestamp `{input}`: timezone offset out of range"
+                ));
+            }
+            let mag = oh * 3_600 + om * 60;
+            if *sign == b'+' { mag } else { -mag }
+        }
+        _ => {
+            return Err(format!(
+                "invalid RFC 3339 timestamp `{input}`: missing or malformed timezone"
+            ));
+        }
+    };
+
+    let days = days_from_civil(year, month, day);
+    let sec_clamped = second.min(59) as i64;
+    let local_secs = days
+        .checked_mul(86_400)
+        .and_then(|d| d.checked_add((hour as i64) * 3_600 + (minute as i64) * 60 + sec_clamped))
+        .ok_or_else(|| format!("RFC 3339 timestamp `{input}` overflowed"))?;
+    let utc_secs = local_secs - offset_secs;
+    u64::try_from(utc_secs).map_err(|_| format!("RFC 3339 timestamp `{input}` precedes Unix epoch"))
+}
+
+fn parse_ascii_digits<T: From<u32>>(bytes: &[u8]) -> Result<T, String> {
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err("non-digit character in timestamp field".to_owned());
+        }
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as u32))
+            .ok_or_else(|| "timestamp digit overflow".to_owned())?;
+    }
+    Ok(T::from(acc))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
 /// Extracts JSON-RPC JSON payloads from an MCP Streamable HTTP response body,
 /// supporting both `application/json` and `text/event-stream` (SSE `data:` frames).
 pub fn extract_mcp_response_payloads(content_type: Option<&str>, body: &[u8]) -> Vec<Value> {
@@ -647,6 +962,21 @@ pub fn serialize_json_bytes(value: &Value) -> Result<Bytes, String> {
         .map_err(|e| format!("failed to serialize JSON-RPC payload: {e}"))
 }
 
+/// Percent-encodes a single URI path segment using the unreserved charset
+/// `[A-Za-z0-9\-_.~]` (matching `ControlPlaneHttpClient`).
+pub(crate) fn url_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -698,6 +1028,7 @@ mod tests {
             allowed_servers: vec!["github".to_owned()],
             allowed_tools: vec!["github__*".to_owned()],
             denied_tools: vec!["*delete*".to_owned()],
+            hidden_tools: vec!["github__secret*".to_owned()],
             allowed_resources: vec![],
             allowed_prompts: vec![],
             allowed_methods: vec![],
@@ -708,8 +1039,117 @@ mod tests {
             metadata: BTreeMap::new(),
         };
         assert!(p.allows_tool("github__list_issues", Some("list_issues")));
+        assert!(p.allows_tool_in_list("github__list_issues", Some("list_issues")));
+        assert!(p.allows_tool("github__secret_tool", Some("secret_tool")));
+        assert!(!p.allows_tool_in_list("github__secret_tool", Some("secret_tool")));
         assert!(!p.allows_tool("github__delete_repo", Some("delete_repo")));
         assert!(!p.allows_tool("postgres__query", Some("query")));
+    }
+
+    #[test]
+    fn canonical_args_sha256_is_order_independent_and_prefixed() {
+        let a = json!({ "b": 2, "a": { "y": true, "x": "hello" } });
+        let b = json!({ "a": { "x": "hello", "y": true }, "b": 2 });
+        let c = json!({ "a": { "x": "world", "y": true }, "b": 2 });
+        let ha = canonical_args_sha256(&a);
+        let hb = canonical_args_sha256(&b);
+        let hc = canonical_args_sha256(&c);
+        assert!(ha.starts_with("sha256:"));
+        assert_eq!(ha.len(), 7 + 64);
+        assert_eq!(ha, hb);
+        assert_ne!(ha, hc);
+    }
+
+    #[test]
+    fn kill_switch_matches_four_scopes_and_expiry() {
+        let exp_secs = parse_rfc3339_utc_secs("2026-12-01T12:00:00Z").unwrap();
+        let json_rules: Vec<KillSwitchRule> = vec![
+            serde_json::from_value(json!({
+                "id": "ks-p",
+                "scope": "principal",
+                "target": "agent-*",
+                "reason": "principal blocked",
+                "expires_at": "2026-12-01T12:00:00Z"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "ks-s",
+                "scope": "session",
+                "target": "sess_99",
+                "expires_at": null
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "ks-srv",
+                "scope": "server",
+                "target": "postgres",
+                "expires_at": exp_secs + 60
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "ks-tool",
+                "scope": "tool",
+                "target": "github__delete_*",
+            }))
+            .unwrap(),
+        ];
+
+        let before = exp_secs - 10;
+        let hit_p = match_kill_switch(
+            &json_rules,
+            before,
+            Some("agent-1"),
+            None,
+            Some("github"),
+            Some("github__list"),
+            Some("list"),
+        )
+        .unwrap();
+        assert_eq!(hit_p.id.as_deref(), Some("ks-p"));
+
+        // After ks-p expires, principal agent-1 is no longer matched, but session/server/tool still match
+        let after = exp_secs;
+        assert!(
+            match_kill_switch(
+                &json_rules,
+                after,
+                Some("agent-1"),
+                None,
+                Some("github"),
+                Some("github__list"),
+                Some("list"),
+            )
+            .is_none()
+        );
+        assert_eq!(
+            match_kill_switch(&json_rules, after, None, Some("sess_99"), None, None, None)
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("ks-s")
+        );
+        assert_eq!(
+            match_kill_switch(&json_rules, after, None, None, Some("postgres"), None, None)
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("ks-srv")
+        );
+        assert_eq!(
+            match_kill_switch(
+                &json_rules,
+                after,
+                None,
+                None,
+                Some("github"),
+                Some("github__delete_repo"),
+                Some("delete_repo"),
+            )
+            .unwrap()
+            .id
+            .as_deref(),
+            Some("ks-tool")
+        );
     }
 
     proptest! {

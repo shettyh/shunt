@@ -22,6 +22,7 @@ pub struct ReloadController {
     compiler: Arc<SnapshotCompiler>,
     reloader: ServerReloader,
     inspect: Arc<ArcSwap<SnapshotInspect>>,
+    pin_trace_enabled: bool,
     reload_lock: Mutex<()>,
 }
 
@@ -32,13 +33,26 @@ impl ReloadController {
         reloader: ServerReloader,
         initial_inspect: SnapshotInspect,
     ) -> Self {
+        let pin_trace_enabled =
+            reloader.is_trace_enabled() && initial_inspect.telemetry_backend == "disabled";
         Self {
             provider,
             compiler,
             reloader,
             inspect: Arc::new(ArcSwap::from_pointee(initial_inspect)),
+            pin_trace_enabled,
             reload_lock: Mutex::new(()),
         }
+    }
+
+    /// Pins per-hook microsecond timing capture on (e.g., for `dev` or `--ui` mode) even when
+    /// `[telemetry]` is disabled or reloaded off.
+    pub fn with_pinned_trace_enabled(mut self, pinned: bool) -> Self {
+        self.pin_trace_enabled = pinned;
+        if pinned {
+            self.reloader.set_trace_enabled(true);
+        }
+        self
     }
 
     /// Returns the redacted inspection view of the currently active snapshot.
@@ -70,6 +84,9 @@ impl ReloadController {
                 .map_err(|e| ConfigError::Tls(e.to_string()))?;
         }
         self.reloader.swap_snapshot(bundle.snapshot);
+        self.reloader.set_trace_enabled(
+            self.pin_trace_enabled || self.compiler.runtime_registry().has_active_telemetry(),
+        );
         self.inspect.store(Arc::new(bundle.inspect.clone()));
 
         info!(
@@ -167,4 +184,107 @@ pub fn start_file_watcher(
         _watcher: watcher,
         task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLock;
+
+    use shunt_engine::{GatewayServer, RuntimeRegistry};
+    use shunt_plugin_sdk::PluginRegistry;
+    use shunt_plugins::{PrometheusMetrics, register_builtin_plugins};
+
+    use super::*;
+    use crate::provider::{InlineConfigProvider, LoadedConfig};
+
+    struct MutableProvider(Arc<RwLock<String>>);
+
+    impl ConfigProvider for MutableProvider {
+        fn source_name(&self) -> String {
+            "mutable.toml".to_owned()
+        }
+
+        fn load(&self) -> Result<LoadedConfig, ConfigError> {
+            let src = self.0.read().expect("lock").clone();
+            InlineConfigProvider::from_toml("mutable.toml", src).load()
+        }
+    }
+
+    fn cfg_with_telemetry(enabled: bool) -> String {
+        let tel_block = if enabled {
+            r#"
+[telemetry]
+enabled = true
+endpoint = "/ingest/v1/traces"
+
+[[plugins]]
+name = "otel-trace"
+"#
+        } else {
+            ""
+        };
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+[admin]
+enabled = false
+{tel_block}
+[[upstreams]]
+name = "up"
+endpoints = ["http://127.0.0.1:8080"]
+[[routes]]
+id = "r1"
+path_prefix = "/"
+upstream = "up"
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn reload_controller_toggles_trace_enabled_with_telemetry_and_honors_pin() {
+        let toml_src = Arc::new(RwLock::new(cfg_with_telemetry(false)));
+        let provider: Arc<dyn ConfigProvider> = Arc::new(MutableProvider(Arc::clone(&toml_src)));
+
+        let mut reg = PluginRegistry::new();
+        register_builtin_plugins(&mut reg, Arc::new(PrometheusMetrics::new()));
+        let runtime = Arc::new(RuntimeRegistry::new());
+        let compiler = Arc::new(SnapshotCompiler::new(Arc::new(reg), Arc::clone(&runtime)));
+
+        let initial_bundle = compiler.compile(&provider.load().unwrap()).unwrap();
+        let gw = GatewayServer::new(initial_bundle.snapshot)
+            .with_trace_enabled(runtime.has_active_telemetry())
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let reloader = gw.reloader();
+        assert!(!reloader.is_trace_enabled());
+
+        let ctrl = ReloadController::new(
+            Arc::clone(&provider),
+            Arc::clone(&compiler),
+            reloader.clone(),
+            initial_bundle.inspect,
+        );
+
+        // Reload with telemetry enabled -> trace_enabled becomes true
+        *toml_src.write().unwrap() = cfg_with_telemetry(true);
+        ctrl.reload().unwrap();
+        assert!(runtime.has_active_telemetry());
+        assert!(reloader.is_trace_enabled());
+
+        // Reload with telemetry disabled -> trace_enabled returns to false
+        *toml_src.write().unwrap() = cfg_with_telemetry(false);
+        ctrl.reload().unwrap();
+        assert!(!runtime.has_active_telemetry());
+        assert!(!reloader.is_trace_enabled());
+
+        // When pinned (e.g., dev_mode or --ui), trace_enabled stays true even without telemetry
+        let pinned_ctrl = ctrl.with_pinned_trace_enabled(true);
+        assert!(reloader.is_trace_enabled());
+        pinned_ctrl.reload().unwrap();
+        assert!(reloader.is_trace_enabled());
+
+        gw.shutdown().await;
+    }
 }

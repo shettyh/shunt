@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,14 +16,16 @@ use tracing::warn;
 use crate::types::{
     DEFAULT_PROTOCOL_VERSION, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, MCP_ERR_FORBIDDEN, MCP_ERR_UPSTREAM_ERROR, MCP_NAME_HEADER,
-    MCP_PROTOCOL_VERSION_HEADER, MCP_SESSION_HEADER, McpPrincipal, McpRequestMeta, McpUpstreamAuth,
-    ResolvedUpstreamAuth, SUPPORTED_PROTOCOL_VERSIONS, extract_mcp_response_payloads,
-    get_header_str, join_namespaced, jsonrpc_error_response, jsonrpc_result_response,
-    parse_mcp_jsonrpc_request, serialize_json_bytes, sha256_hex, split_namespaced,
+    MCP_PROTOCOL_VERSION_HEADER, MCP_SESSION_HEADER, McpEarlyRejectMeta, McpPrincipal,
+    McpRequestMeta, McpUpstreamAuth, ResolvedUpstreamAuth, SUPPORTED_PROTOCOL_VERSIONS,
+    canonical_args_sha256, extract_mcp_response_payloads, get_header_str, join_namespaced,
+    jsonrpc_error_response, jsonrpc_result_response, parse_mcp_jsonrpc_request,
+    serialize_json_bytes, sha256_hex, split_namespaced, url_encode_segment,
 };
 
 const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const DEFAULT_CATALOG_TTL_SECS: u64 = 60;
+const DEFAULT_CATALOG_REPORT_INTERVAL_SECS: u64 = 60;
 const DEFAULT_SESSION_TTL_SECS: u64 = 3_600;
 const DEFAULT_MAX_SESSIONS: usize = 16_384;
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 5_000;
@@ -50,6 +52,10 @@ fn default_max_body_bytes() -> usize {
 
 fn default_catalog_ttl_secs() -> u64 {
     DEFAULT_CATALOG_TTL_SECS
+}
+
+fn default_catalog_report_interval_secs() -> u64 {
+    DEFAULT_CATALOG_REPORT_INTERVAL_SECS
 }
 
 fn default_session_ttl_secs() -> u64 {
@@ -149,6 +155,16 @@ struct McpRouterConfig {
     /// Optional server name to proxy `GET` SSE streams to in multiplexer mode.
     #[serde(default)]
     default_sse_server: Option<String>,
+    /// Optional control-plane or HTTP endpoint to report hash-deduplicated MCP catalogs
+    /// (e.g., `"/cp/v1/nodes/{node_id}/mcp-catalog"`).
+    #[serde(default)]
+    catalog_endpoint: Option<String>,
+    /// Interval in seconds between background catalog discovery/report checks (default: 60).
+    #[serde(default = "default_catalog_report_interval_secs")]
+    catalog_report_interval_secs: u64,
+    /// Optional node ID substituted for `{node_id}` in `catalog_endpoint`.
+    #[serde(default)]
+    node_id: Option<String>,
     /// Named backend MCP servers for virtual multiplexer mode.
     /// When empty, `mcp-router` runs in single-server passthrough governance mode.
     #[serde(default)]
@@ -174,6 +190,9 @@ impl Default for McpRouterConfig {
             upstream_auth: McpUpstreamAuth::None,
             default_server_label: None,
             default_sse_server: None,
+            catalog_endpoint: None,
+            catalog_report_interval_secs: DEFAULT_CATALOG_REPORT_INTERVAL_SECS,
+            node_id: None,
             servers: BTreeMap::new(),
         }
     }
@@ -487,9 +506,104 @@ impl PluginFactory for McpRouterFactory {
             });
         }
 
+        let catalog_endpoint_uri = match cfg
+            .catalog_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let node_id_sub = cfg
+                    .node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(url_encode_segment)
+                    .unwrap_or_else(|| "__node_id__".to_owned());
+                let resolved = raw.replace("{node_id}", &node_id_sub);
+                let uri = resolved
+                    .parse::<Uri>()
+                    .map_err(|e| PluginBuildError::BuildFailed {
+                        plugin: self.name().to_owned(),
+                        message: format!("invalid catalog_endpoint URI `{raw}`: {e}"),
+                    })?;
+                let valid_scheme = match uri.scheme_str() {
+                    None => uri.path().starts_with('/'),
+                    Some("http" | "https" | "mock") => uri.authority().is_some(),
+                    Some(_) => false,
+                };
+                if !valid_scheme {
+                    return Err(PluginBuildError::BuildFailed {
+                        plugin: self.name().to_owned(),
+                        message: format!(
+                            "catalog_endpoint `{raw}` must be a relative `/...` path or http(s)/mock URL"
+                        ),
+                    });
+                }
+                Some(uri)
+            }
+            None => None,
+        };
+
         let state = ctx.state_handle();
         let sessions = state.get_or_init("mcp-sessions", McpSessionTable::default);
         let catalogs = state.get_or_init("mcp-catalogs", McpCatalogTable::default);
+        let servers = Arc::new(servers);
+        let catalog_ttl = Duration::from_secs(cfg.catalog_ttl_secs);
+        let discovery_timeout = Duration::from_millis(cfg.discovery_timeout_ms.max(100));
+        let http_client = ctx.http_client();
+        let clock = ctx.clock();
+
+        let (catalog_reporter, catalog_shutdown) = if let (Some(endpoint), Some(client)) =
+            (catalog_endpoint_uri, http_client.clone())
+            && !servers.is_empty()
+        {
+            let reporter = Arc::new(CatalogReporter {
+                endpoint,
+                http_client: client,
+                servers: Arc::clone(&servers),
+                catalogs: Arc::clone(&catalogs),
+                clock: Arc::clone(&clock),
+                catalog_ttl,
+                discovery_timeout,
+                partial_discovery_ok: cfg.partial_discovery_ok,
+                has_reported: AtomicBool::new(false),
+                state: tokio::sync::Mutex::new(CatalogReportState::default()),
+            });
+            let shutdown = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (tx, mut rx) = tokio::sync::watch::channel(false);
+                let reporter_bg = Arc::clone(&reporter);
+                let interval = Duration::from_secs(cfg.catalog_report_interval_secs.max(1));
+                handle.spawn(async move {
+                    tokio::task::yield_now().await;
+                    loop {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        let ok = reporter_bg.run_once().await;
+                        let delay = if ok {
+                            interval
+                        } else {
+                            interval.min(Duration::from_secs(2))
+                        };
+                        tokio::select! {
+                            _ = rx.changed() => {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                });
+                Some(tx)
+            } else {
+                None
+            };
+            (Some(reporter), shutdown)
+        } else {
+            (None, None)
+        };
 
         Ok(Arc::new(McpRouterPlugin {
             max_body_bytes: cfg.max_body_bytes,
@@ -499,10 +613,10 @@ impl PluginFactory for McpRouterFactory {
             allow_batch: cfg.allow_batch,
             response_headers: cfg.response_headers,
             mirror_mcp_name_header: cfg.mirror_mcp_name_header,
-            catalog_ttl: Duration::from_secs(cfg.catalog_ttl_secs),
+            catalog_ttl,
             session_ttl: Duration::from_secs(cfg.session_ttl_secs.max(1)),
             max_sessions: cfg.max_sessions.max(1),
-            discovery_timeout: Duration::from_millis(cfg.discovery_timeout_ms.max(100)),
+            discovery_timeout,
             partial_discovery_ok: cfg.partial_discovery_ok,
             upstream_path: cfg.upstream_path,
             upstream_auth,
@@ -510,12 +624,176 @@ impl PluginFactory for McpRouterFactory {
                 .default_server_label
                 .unwrap_or_else(|| "default".to_owned()),
             default_sse_server: cfg.default_sse_server,
-            servers: Arc::new(servers),
+            servers,
             sessions,
             catalogs,
-            http_client: ctx.http_client(),
-            clock: ctx.clock(),
+            http_client,
+            clock,
+            catalog_reporter,
+            catalog_shutdown,
         }))
+    }
+}
+
+#[derive(Default)]
+struct CatalogReportState {
+    last_reported_hash: Option<String>,
+}
+
+struct CatalogReporter {
+    endpoint: Uri,
+    http_client: Arc<dyn HttpClient>,
+    servers: Arc<BTreeMap<String, CompiledServer>>,
+    catalogs: Arc<McpCatalogTable>,
+    clock: Arc<dyn Clock>,
+    catalog_ttl: Duration,
+    discovery_timeout: Duration,
+    partial_discovery_ok: bool,
+    has_reported: AtomicBool,
+    state: tokio::sync::Mutex<CatalogReportState>,
+}
+
+impl CatalogReporter {
+    async fn run_once(&self) -> bool {
+        let mut guard = self.state.lock().await;
+        let mut servers_vec = Vec::with_capacity(self.servers.len());
+        let mut endpoint_servers = 0usize;
+        let mut any_endpoint_ok = false;
+
+        for srv in self.servers.values().filter(|s| s.enabled) {
+            if srv.endpoint.is_some() {
+                endpoint_servers += 1;
+            }
+            let mut tools = Vec::new();
+            let mut resources = Vec::new();
+            let mut prompts = Vec::new();
+
+            for (method, result_field) in [
+                ("tools/list", "tools"),
+                ("resources/list", "resources"),
+                ("prompts/list", "prompts"),
+            ] {
+                let now = self.clock.now();
+                let cache_key = format!("{}::{method}", srv.name);
+                let res = if method == "tools/list" && !srv.static_tools.is_empty() {
+                    Ok(srv.static_tools.clone())
+                } else if self.catalog_ttl > Duration::ZERO
+                    && let Some(cached) = self.catalogs.get(&cache_key, now)
+                {
+                    Ok(cached)
+                } else {
+                    let fetched = McpRouterPlugin::fetch_server_catalog(
+                        self.http_client.as_ref(),
+                        srv,
+                        method,
+                        result_field,
+                        self.discovery_timeout,
+                    )
+                    .await;
+                    if let Ok(ref items) = fetched
+                        && self.catalog_ttl > Duration::ZERO
+                    {
+                        self.catalogs.insert(
+                            cache_key,
+                            items.clone(),
+                            self.clock.now(),
+                            self.catalog_ttl,
+                        );
+                    }
+                    fetched
+                };
+
+                match res {
+                    Ok(items) => {
+                        if srv.endpoint.is_some() {
+                            any_endpoint_ok = true;
+                        }
+                        match method {
+                            "tools/list" => tools = items,
+                            "resources/list" => resources = items,
+                            _ => prompts = items,
+                        }
+                    }
+                    Err(err) => {
+                        if !self.partial_discovery_ok {
+                            warn!(server = %srv.name, method = %method, error = %err, "background MCP catalog discovery failed");
+                            return false;
+                        }
+                        warn!(server = %srv.name, method = %method, error = %err, "background MCP catalog discovery failed for method; treating as empty");
+                    }
+                }
+            }
+
+            servers_vec.push(json!({
+                "server": srv.name,
+                "tools": tools,
+                "resources": resources,
+                "prompts": prompts,
+            }));
+        }
+
+        if endpoint_servers > 0 && !any_endpoint_ok {
+            return false;
+        }
+
+        let servers_json = Value::Array(servers_vec);
+        let catalog_hash = canonical_args_sha256(&servers_json);
+        if guard.last_reported_hash.as_deref() == Some(catalog_hash.as_str()) {
+            self.has_reported.store(true, Ordering::Release);
+            return true;
+        }
+
+        let payload = json!({
+            "catalog_hash": catalog_hash,
+            "servers": servers_json,
+        });
+        let Ok(body) = serde_json::to_vec(&payload) else {
+            return false;
+        };
+
+        let req = HttpRequest::post(self.endpoint.clone())
+            .with_header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )
+            .with_body(body)
+            .with_timeout(self.discovery_timeout.max(Duration::from_secs(5)));
+
+        match self.http_client.send(req).await {
+            Ok(resp) if resp.status.is_success() => {
+                guard.last_reported_hash = Some(catalog_hash);
+                self.has_reported.store(true, Ordering::Release);
+                true
+            }
+            Ok(resp) => {
+                warn!(
+                    status = resp.status.as_u16(),
+                    endpoint = %self.endpoint,
+                    "failed to report MCP catalog to control plane"
+                );
+                false
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    endpoint = %self.endpoint,
+                    "failed to send MCP catalog report to control plane"
+                );
+                false
+            }
+        }
+    }
+
+    fn trigger_if_unreported(self: &Arc<Self>) {
+        if self.has_reported.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let reporter = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = reporter.run_once().await;
+            });
+        }
     }
 }
 
@@ -542,6 +820,16 @@ pub struct McpRouterPlugin {
     catalogs: Arc<McpCatalogTable>,
     http_client: Option<Arc<dyn HttpClient>>,
     clock: Arc<dyn Clock>,
+    catalog_reporter: Option<Arc<CatalogReporter>>,
+    catalog_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for McpRouterPlugin {
+    fn drop(&mut self) {
+        if let Some(ref tx) = self.catalog_shutdown {
+            let _ = tx.send(true);
+        }
+    }
 }
 
 impl McpRouterPlugin {
@@ -625,7 +913,7 @@ impl McpRouterPlugin {
             };
             let namespaced = join_namespaced(server_name, sep, &raw_name);
             if let Some(p) = principal
-                && !p.allows_tool(&namespaced, Some(&raw_name))
+                && !p.allows_tool_in_list(&namespaced, Some(&raw_name))
             {
                 continue;
             }
@@ -874,7 +1162,8 @@ impl HttpPlugin for McpRouterPlugin {
 
         // Handle DELETE session termination in multiplexer mode immediately.
         if req.method == Method::DELETE && self.is_multiplexer() {
-            let principal_id = ctx.get_ext::<McpPrincipal>().map(|p| p.id.as_str());
+            let principal_opt = ctx.get_ext::<McpPrincipal>().cloned();
+            let principal_id = principal_opt.as_ref().map(|p| p.id.as_str());
             if let Some(ref sid) = session_id {
                 let now = self.clock.now();
                 if self
@@ -882,11 +1171,25 @@ impl HttpPlugin for McpRouterPlugin {
                     .touch_and_verify(sid, principal_id, now, self.session_ttl)
                     .is_err()
                 {
+                    let detail = "Mcp-Session-Id belongs to a different authenticated principal";
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_auth",
+                        reason_code: "session_hijack",
+                        detail: detail.to_owned(),
+                        method: "_session_delete".to_owned(),
+                        server: "gateway".to_owned(),
+                        tool_name: None,
+                        principal_id: principal_opt.as_ref().map(|p| p.id.clone()),
+                        team: principal_opt.and_then(|p| p.team),
+                        session_id: Some(sid.clone()),
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         None,
                         MCP_ERR_FORBIDDEN,
-                        "Mcp-Session-Id belongs to a different authenticated principal",
+                        detail,
                         None,
                     )));
                 }
@@ -921,17 +1224,31 @@ impl HttpPlugin for McpRouterPlugin {
                 if let Some(ref sse_srv_name) = self.default_sse_server
                     && let Some(srv) = self.servers.get(sse_srv_name)
                 {
-                    if let Some(p) = ctx.get_ext::<McpPrincipal>()
+                    if let Some(p) = ctx.get_ext::<McpPrincipal>().cloned()
                         && !p.allows_server(&srv.name)
                     {
+                        let detail = format!(
+                            "principal `{}` is not allowed to access server `{}`",
+                            p.id, srv.name
+                        );
+                        ctx.insert_ext(McpEarlyRejectMeta {
+                            category: "mcp_acl",
+                            reason_code: "acl_server_denied",
+                            detail: detail.clone(),
+                            method: "_sse_stream".to_owned(),
+                            server: srv.name.clone(),
+                            tool_name: None,
+                            principal_id: Some(p.id),
+                            team: p.team,
+                            session_id,
+                            kill_switch_scope: None,
+                            kill_switch_rule_id: None,
+                        });
                         return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                             StatusCode::FORBIDDEN,
                             None,
                             MCP_ERR_FORBIDDEN,
-                            format!(
-                                "principal `{}` is not allowed to access server `{}`",
-                                p.id, srv.name
-                            ),
+                            detail,
                             None,
                         )));
                     }
@@ -1001,9 +1318,24 @@ impl HttpPlugin for McpRouterPlugin {
             return HookResult::Ready(Flow::Continue);
         }
 
+        let principal = ctx.get_ext::<McpPrincipal>().cloned();
+
         let parsed_list = match parse_mcp_jsonrpc_request(body, self.allow_batch) {
             Ok(v) => v,
             Err(err) => {
+                ctx.insert_ext(McpEarlyRejectMeta {
+                    category: "mcp_protocol",
+                    reason_code: "parse_error",
+                    detail: err.message.clone(),
+                    method: hdrs.method.as_str().to_owned(),
+                    server: "-".to_owned(),
+                    tool_name: None,
+                    principal_id: principal.as_ref().map(|p| p.id.clone()),
+                    team: principal.and_then(|p| p.team),
+                    session_id: hdrs.session_id,
+                    kill_switch_scope: None,
+                    kill_switch_rule_id: None,
+                });
                 return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                     StatusCode::BAD_REQUEST,
                     None,
@@ -1018,21 +1350,34 @@ impl HttpPlugin for McpRouterPlugin {
             .into_iter()
             .next()
             .expect("non-empty parsed list");
-        let principal = ctx.get_ext::<McpPrincipal>().cloned();
         let now = self.clock.now();
 
         // Check principal method ACL first
         if let Some(ref p) = principal
             && !p.allows_method(&req.method)
         {
+            let detail = format!(
+                "principal `{}` is not permitted to invoke `{}`",
+                p.id, req.method
+            );
+            ctx.insert_ext(McpEarlyRejectMeta {
+                category: "mcp_acl",
+                reason_code: "acl_method_denied",
+                detail: detail.clone(),
+                method: req.method,
+                server: "-".to_owned(),
+                tool_name: req.tool_name,
+                principal_id: Some(p.id.clone()),
+                team: p.team.clone(),
+                session_id: hdrs.session_id,
+                kill_switch_scope: None,
+                kill_switch_rule_id: None,
+            });
             return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                 StatusCode::FORBIDDEN,
                 req.id.as_ref(),
                 MCP_ERR_FORBIDDEN,
-                format!(
-                    "principal `{}` is not permitted to invoke `{}`",
-                    p.id, req.method
-                ),
+                detail,
                 None,
             )));
         }
@@ -1050,11 +1395,25 @@ impl HttpPlugin for McpRouterPlugin {
                 )
                 .is_err()
         {
+            let detail = "Mcp-Session-Id belongs to a different authenticated principal";
+            ctx.insert_ext(McpEarlyRejectMeta {
+                category: "mcp_auth",
+                reason_code: "session_hijack",
+                detail: detail.to_owned(),
+                method: req.method,
+                server: "gateway".to_owned(),
+                tool_name: req.tool_name,
+                principal_id: principal.as_ref().map(|p| p.id.clone()),
+                team: principal.and_then(|p| p.team),
+                session_id: Some(sid.clone()),
+                kill_switch_scope: None,
+                kill_switch_rule_id: None,
+            });
             return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                 StatusCode::FORBIDDEN,
                 req.id.as_ref(),
                 MCP_ERR_FORBIDDEN,
-                "Mcp-Session-Id belongs to a different authenticated principal",
+                detail,
                 None,
             )));
         }
@@ -1069,42 +1428,84 @@ impl HttpPlugin for McpRouterPlugin {
                 if let Some(ref tool) = req.tool_name
                     && !p.allows_tool(tool, Some(tool))
                 {
+                    let detail = format!(
+                        "principal `{}` is not permitted to call tool `{tool}`",
+                        p.id
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_acl",
+                        reason_code: "acl_tool_denied",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: self.default_server_label.clone(),
+                        tool_name: Some(tool.clone()),
+                        principal_id: Some(p.id.clone()),
+                        team: p.team.clone(),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         req.id.as_ref(),
                         MCP_ERR_FORBIDDEN,
-                        format!(
-                            "principal `{}` is not permitted to call tool `{tool}`",
-                            p.id
-                        ),
+                        detail,
                         None,
                     )));
                 }
                 if let Some(ref uri) = req.resource_uri
                     && !p.allows_resource(uri)
                 {
+                    let detail = format!(
+                        "principal `{}` is not permitted to access resource `{uri}`",
+                        p.id
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_acl",
+                        reason_code: "acl_resource_denied",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: self.default_server_label.clone(),
+                        tool_name: None,
+                        principal_id: Some(p.id.clone()),
+                        team: p.team.clone(),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         req.id.as_ref(),
                         MCP_ERR_FORBIDDEN,
-                        format!(
-                            "principal `{}` is not permitted to access resource `{uri}`",
-                            p.id
-                        ),
+                        detail,
                         None,
                     )));
                 }
                 if let Some(ref prompt) = req.prompt_name
                     && !p.allows_prompt(prompt, Some(prompt))
                 {
+                    let detail = format!(
+                        "principal `{}` is not permitted to get prompt `{prompt}`",
+                        p.id
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_acl",
+                        reason_code: "acl_prompt_denied",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: self.default_server_label.clone(),
+                        tool_name: None,
+                        principal_id: Some(p.id.clone()),
+                        team: p.team.clone(),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         req.id.as_ref(),
                         MCP_ERR_FORBIDDEN,
-                        format!(
-                            "principal `{}` is not permitted to get prompt `{prompt}`",
-                            p.id
-                        ),
+                        detail,
                         None,
                     )));
                 }
@@ -1291,6 +1692,9 @@ impl HttpPlugin for McpRouterPlugin {
                 };
 
                 if all_warm {
+                    if let Some(ref reporter) = self.catalog_reporter {
+                        reporter.trigger_if_unreported();
+                    }
                     let mut aggregated = Vec::new();
                     for (srv_name, items) in per_server_items {
                         match req.method.as_str() {
@@ -1348,6 +1752,7 @@ impl HttpPlugin for McpRouterPlugin {
                 let ttl = self.catalog_ttl;
                 let partial_ok = self.partial_discovery_ok;
                 let response_headers = self.response_headers;
+                let catalog_reporter = self.catalog_reporter.clone();
 
                 ctx.insert_ext(meta.clone());
 
@@ -1468,16 +1873,33 @@ impl HttpPlugin for McpRouterPlugin {
                                 .insert(HeaderName::from_static("x-shunt-mcp-method"), v);
                         }
                     }
+                    if let Some(reporter) = catalog_reporter {
+                        reporter.trigger_if_unreported();
+                    }
                     Flow::Respond(resp)
                 })
             }
             "tools/call" => {
                 let Some(full_tool) = req.tool_name.clone() else {
+                    let detail = "tools/call requires string `params.name`";
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "invalid_params",
+                        detail: detail.to_owned(),
+                        method: req.method,
+                        server: "gateway".to_owned(),
+                        tool_name: None,
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::BAD_REQUEST,
                         req.id.as_ref(),
                         JSONRPC_INVALID_PARAMS,
-                        "tools/call requires string `params.name`",
+                        detail,
                         None,
                     )));
                 };
@@ -1485,50 +1907,106 @@ impl HttpPlugin for McpRouterPlugin {
                 let Some((srv_name, raw_tool)) =
                     split_namespaced(&full_tool, &self.namespace_separator)
                 else {
+                    let detail = format!(
+                        "tool `{full_tool}` must be namespaced as `<server>{}<tool>`",
+                        self.namespace_separator
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "invalid_params",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: "gateway".to_owned(),
+                        tool_name: Some(full_tool),
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::BAD_REQUEST,
                         req.id.as_ref(),
                         JSONRPC_INVALID_PARAMS,
-                        format!(
-                            "tool `{full_tool}` must be namespaced as `<server>{}<tool>`",
-                            self.namespace_separator
-                        ),
+                        detail,
                         None,
                     )));
                 };
 
                 let Some(srv) = self.servers.get(srv_name).filter(|s| s.enabled) else {
+                    let detail = format!("unknown or disabled MCP server `{srv_name}`");
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "unknown_server",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: srv_name.to_owned(),
+                        tool_name: Some(full_tool),
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::NOT_FOUND,
                         req.id.as_ref(),
                         JSONRPC_METHOD_NOT_FOUND,
-                        format!("unknown or disabled MCP server `{srv_name}`"),
+                        detail,
                         None,
                     )));
                 };
 
                 if let Some(ref p) = principal {
                     if !p.allows_server(&srv.name) {
+                        let detail = format!(
+                            "principal `{}` is not permitted to access MCP server `{}`",
+                            p.id, srv.name
+                        );
+                        ctx.insert_ext(McpEarlyRejectMeta {
+                            category: "mcp_acl",
+                            reason_code: "acl_server_denied",
+                            detail: detail.clone(),
+                            method: req.method,
+                            server: srv.name.clone(),
+                            tool_name: Some(full_tool),
+                            principal_id: Some(p.id.clone()),
+                            team: p.team.clone(),
+                            session_id: hdrs.session_id,
+                            kill_switch_scope: None,
+                            kill_switch_rule_id: None,
+                        });
                         return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                             StatusCode::FORBIDDEN,
                             req.id.as_ref(),
                             MCP_ERR_FORBIDDEN,
-                            format!(
-                                "principal `{}` is not permitted to access MCP server `{}`",
-                                p.id, srv.name
-                            ),
+                            detail,
                             None,
                         )));
                     }
                     if !p.allows_tool(&full_tool, Some(raw_tool)) {
+                        let detail = format!(
+                            "principal `{}` is not permitted to call tool `{full_tool}`",
+                            p.id
+                        );
+                        ctx.insert_ext(McpEarlyRejectMeta {
+                            category: "mcp_acl",
+                            reason_code: "acl_tool_denied",
+                            detail: detail.clone(),
+                            method: req.method,
+                            server: srv.name.clone(),
+                            tool_name: Some(full_tool),
+                            principal_id: Some(p.id.clone()),
+                            team: p.team.clone(),
+                            session_id: hdrs.session_id,
+                            kill_switch_scope: None,
+                            kill_switch_rule_id: None,
+                        });
                         return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                             StatusCode::FORBIDDEN,
                             req.id.as_ref(),
                             MCP_ERR_FORBIDDEN,
-                            format!(
-                                "principal `{}` is not permitted to call tool `{full_tool}`",
-                                p.id
-                            ),
+                            detail,
                             None,
                         )));
                     }
@@ -1555,21 +2033,49 @@ impl HttpPlugin for McpRouterPlugin {
             }
             "resources/read" | "resources/subscribe" | "resources/unsubscribe" => {
                 let Some(uri) = req.resource_uri.clone() else {
+                    let detail = format!("{} requires string `params.uri`", req.method);
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "invalid_params",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: "gateway".to_owned(),
+                        tool_name: None,
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::BAD_REQUEST,
                         req.id.as_ref(),
                         JSONRPC_INVALID_PARAMS,
-                        format!("{} requires string `params.uri`", req.method),
+                        detail,
                         None,
                     )));
                 };
 
                 let Some(srv) = self.resolve_server_for_resource(&uri) else {
+                    let detail = format!("no MCP server owns resource URI `{uri}`");
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "unknown_server",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: "gateway".to_owned(),
+                        tool_name: None,
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::NOT_FOUND,
                         req.id.as_ref(),
                         JSONRPC_INVALID_PARAMS,
-                        format!("no MCP server owns resource URI `{uri}`"),
+                        detail,
                         None,
                     )));
                 };
@@ -1577,14 +2083,33 @@ impl HttpPlugin for McpRouterPlugin {
                 if let Some(ref p) = principal
                     && (!p.allows_server(&srv.name) || !p.allows_resource(&uri))
                 {
+                    let reason_code = if !p.allows_server(&srv.name) {
+                        "acl_server_denied"
+                    } else {
+                        "acl_resource_denied"
+                    };
+                    let detail = format!(
+                        "principal `{}` is not permitted to access resource `{uri}`",
+                        p.id
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_acl",
+                        reason_code,
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: srv.name.clone(),
+                        tool_name: None,
+                        principal_id: Some(p.id.clone()),
+                        team: p.team.clone(),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         req.id.as_ref(),
                         MCP_ERR_FORBIDDEN,
-                        format!(
-                            "principal `{}` is not permitted to access resource `{uri}`",
-                            p.id
-                        ),
+                        detail,
                         None,
                     )));
                 }
@@ -1610,11 +2135,25 @@ impl HttpPlugin for McpRouterPlugin {
             }
             "prompts/get" => {
                 let Some(full_prompt) = req.prompt_name.clone() else {
+                    let detail = "prompts/get requires string `params.name`";
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "invalid_params",
+                        detail: detail.to_owned(),
+                        method: req.method,
+                        server: "gateway".to_owned(),
+                        tool_name: None,
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::BAD_REQUEST,
                         req.id.as_ref(),
                         JSONRPC_INVALID_PARAMS,
-                        "prompts/get requires string `params.name`",
+                        detail,
                         None,
                     )));
                 };
@@ -1622,24 +2161,52 @@ impl HttpPlugin for McpRouterPlugin {
                 let Some((srv_name, raw_prompt)) =
                     split_namespaced(&full_prompt, &self.namespace_separator)
                 else {
+                    let detail = format!(
+                        "prompt `{full_prompt}` must be namespaced as `<server>{}<prompt>`",
+                        self.namespace_separator
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "invalid_params",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: "gateway".to_owned(),
+                        tool_name: None,
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::BAD_REQUEST,
                         req.id.as_ref(),
                         JSONRPC_INVALID_PARAMS,
-                        format!(
-                            "prompt `{full_prompt}` must be namespaced as `<server>{}<prompt>`",
-                            self.namespace_separator
-                        ),
+                        detail,
                         None,
                     )));
                 };
 
                 let Some(srv) = self.servers.get(srv_name).filter(|s| s.enabled) else {
+                    let detail = format!("unknown or disabled MCP server `{srv_name}`");
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_protocol",
+                        reason_code: "unknown_server",
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: srv_name.to_owned(),
+                        tool_name: None,
+                        principal_id: principal.as_ref().map(|p| p.id.clone()),
+                        team: principal.and_then(|p| p.team),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::NOT_FOUND,
                         req.id.as_ref(),
                         JSONRPC_METHOD_NOT_FOUND,
-                        format!("unknown or disabled MCP server `{srv_name}`"),
+                        detail,
                         None,
                     )));
                 };
@@ -1648,14 +2215,33 @@ impl HttpPlugin for McpRouterPlugin {
                     && (!p.allows_server(&srv.name)
                         || !p.allows_prompt(&full_prompt, Some(raw_prompt)))
                 {
+                    let reason_code = if !p.allows_server(&srv.name) {
+                        "acl_server_denied"
+                    } else {
+                        "acl_prompt_denied"
+                    };
+                    let detail = format!(
+                        "principal `{}` is not permitted to get prompt `{full_prompt}`",
+                        p.id
+                    );
+                    ctx.insert_ext(McpEarlyRejectMeta {
+                        category: "mcp_acl",
+                        reason_code,
+                        detail: detail.clone(),
+                        method: req.method,
+                        server: srv.name.clone(),
+                        tool_name: None,
+                        principal_id: Some(p.id.clone()),
+                        team: p.team.clone(),
+                        session_id: hdrs.session_id,
+                        kill_switch_scope: None,
+                        kill_switch_rule_id: None,
+                    });
                     return HookResult::Ready(Flow::Respond(jsonrpc_error_response(
                         StatusCode::FORBIDDEN,
                         req.id.as_ref(),
                         MCP_ERR_FORBIDDEN,
-                        format!(
-                            "principal `{}` is not permitted to get prompt `{full_prompt}`",
-                            p.id
-                        ),
+                        detail,
                         None,
                     )));
                 }
@@ -1680,13 +2266,29 @@ impl HttpPlugin for McpRouterPlugin {
                 });
                 HookResult::Ready(Flow::Continue)
             }
-            other => HookResult::Ready(Flow::Respond(jsonrpc_error_response(
-                StatusCode::BAD_REQUEST,
-                req.id.as_ref(),
-                JSONRPC_METHOD_NOT_FOUND,
-                format!("unsupported MCP multiplexer method `{other}`"),
-                None,
-            ))),
+            other => {
+                let detail = format!("unsupported MCP multiplexer method `{other}`");
+                ctx.insert_ext(McpEarlyRejectMeta {
+                    category: "mcp_protocol",
+                    reason_code: "unsupported_method",
+                    detail: detail.clone(),
+                    method: other.to_owned(),
+                    server: "gateway".to_owned(),
+                    tool_name: None,
+                    principal_id: principal.as_ref().map(|p| p.id.clone()),
+                    team: principal.and_then(|p| p.team),
+                    session_id: hdrs.session_id,
+                    kill_switch_scope: None,
+                    kill_switch_rule_id: None,
+                });
+                HookResult::Ready(Flow::Respond(jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    req.id.as_ref(),
+                    JSONRPC_METHOD_NOT_FOUND,
+                    detail,
+                    None,
+                )))
+            }
         }
     }
 
@@ -1725,8 +2327,21 @@ impl HttpPlugin for McpRouterPlugin {
             return HookResult::Ready(Flow::Continue);
         };
 
-        // Always strip internal approval header before forwarding upstream
-        req.headers.remove("x-shunt-approved");
+        // Always strip internal approval headers before forwarding upstream
+        let approval_headers_to_strip: Vec<HeaderName> = req
+            .headers
+            .keys()
+            .filter(|name| {
+                let lower = name.as_str();
+                lower == "x-shunt-approved"
+                    || lower == "x-shunt-approval-id"
+                    || lower.starts_with("x-shunt-approval-")
+            })
+            .cloned()
+            .collect();
+        for name in approval_headers_to_strip {
+            req.headers.remove(&name);
+        }
 
         if !self.is_multiplexer() {
             if let Some(ref path) = self.upstream_path
@@ -1862,4 +2477,262 @@ impl HttpPlugin for McpRouterPlugin {
 #[allow(dead_code)]
 fn _assert_invalid_request_const_used() -> i64 {
     JSONRPC_INVALID_REQUEST
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
+    use std::sync::RwLock;
+
+    use shunt_plugin_sdk::{
+        BoxFuture, HttpClientError, HttpResponse, ManualClock, StateStore, UpstreamRequest, Version,
+    };
+
+    #[derive(Debug, Default)]
+    struct MockRouterHttpClient {
+        catalog_posts: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl HttpClient for MockRouterHttpClient {
+        fn send<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> BoxFuture<'a, Result<HttpResponse, HttpClientError>> {
+            Box::pin(async move {
+                let uri_str = request.uri.to_string();
+                let doc: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+
+                if uri_str.contains("/mcp-catalog") {
+                    self.catalog_posts.lock().unwrap().push((uri_str, doc));
+                    return Ok(HttpResponse {
+                        status: StatusCode::OK,
+                        headers: shunt_plugin_sdk::HeaderMap::new(),
+                        body: Bytes::from_static(b"{\"ok\":true}"),
+                    });
+                }
+
+                let method = doc.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "tools/list" => json!({
+                        "tools": [
+                            { "name": "list_issues", "inputSchema": { "type": "object" } },
+                            { "name": "secret_admin", "inputSchema": { "type": "object" } }
+                        ]
+                    }),
+                    "resources/list" => json!({
+                        "resources": [{ "uri": "file:///docs/readme.md", "name": "readme" }]
+                    }),
+                    "prompts/list" => json!({
+                        "prompts": [{ "name": "triage" }]
+                    }),
+                    _ => json!({}),
+                };
+                let body = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": doc.get("id").cloned().unwrap_or(Value::Null),
+                    "result": result,
+                }))
+                .unwrap();
+                Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers: shunt_plugin_sdk::HeaderMap::new(),
+                    body: Bytes::from(body),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn router_build_succeeds_without_http_client_and_strips_all_approval_headers() {
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let ctx = BuildContext::new("mcp-router", state, touched);
+        let cfg = PluginConfig::new(json!({
+            "catalog_endpoint": "/cp/v1/nodes/{node_id}/mcp-catalog",
+            "servers": {
+                "github": { "upstream": "mcp_gh" }
+            }
+        }));
+        let plugin = McpRouterFactory.build(&cfg, &ctx).unwrap();
+
+        let mut rctx = RequestCtx::new(1, "127.0.0.1:1000".parse::<SocketAddr>().unwrap(), None);
+        rctx.insert_ext(McpRequestMeta {
+            jsonrpc_id: Some(json!(1)),
+            method: "tools/call".to_owned(),
+            is_notification: false,
+            server: "github".to_owned(),
+            upstream: Some("mcp_gh".to_owned()),
+            tool_name: Some("github__list_issues".to_owned()),
+            backend_tool_name: Some("list_issues".to_owned()),
+            resource_uri: None,
+            prompt_name: None,
+            backend_prompt_name: None,
+            arguments: Some(json!({})),
+            session_id: None,
+            protocol_version: None,
+            approved: true,
+            handled_locally: false,
+        });
+
+        let mut up_req = UpstreamRequest {
+            method: Method::POST,
+            uri: Uri::from_static("/mcp"),
+            headers: {
+                let mut h = shunt_plugin_sdk::HeaderMap::new();
+                h.insert("x-shunt-approved", HeaderValue::from_static("true"));
+                h.insert("x-shunt-approval-id", HeaderValue::from_static("appr_1"));
+                h.insert("x-shunt-approval-sig", HeaderValue::from_static("sig"));
+                h.insert("x-keep", HeaderValue::from_static("1"));
+                h
+            },
+            body: Some(Bytes::from_static(
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"github__list_issues","arguments":{}}}"#,
+            )),
+            endpoint_uri: None,
+        };
+        assert!(matches!(
+            plugin.on_upstream_request(&mut rctx, &mut up_req),
+            HookResult::Ready(Flow::Continue)
+        ));
+        assert!(up_req.headers.get("x-shunt-approved").is_none());
+        assert!(up_req.headers.get("x-shunt-approval-id").is_none());
+        assert!(up_req.headers.get("x-shunt-approval-sig").is_none());
+        assert_eq!(up_req.headers.get("x-keep").unwrap(), "1");
+    }
+
+    #[test]
+    fn filter_tools_respects_hidden_tools() {
+        let p = McpPrincipal {
+            id: "a1".to_owned(),
+            allowed_tools: vec!["github__*".to_owned()],
+            hidden_tools: vec!["github__secret_*".to_owned()],
+            ..McpPrincipal::default()
+        };
+        let tools = vec![
+            json!({ "name": "list_issues" }),
+            json!({ "name": "secret_admin" }),
+        ];
+        let visible = McpRouterPlugin::filter_tools_for_principal(&tools, "github", "__", Some(&p));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["name"], "github__list_issues");
+    }
+
+    #[tokio::test]
+    async fn catalog_reporter_discovers_all_methods_and_deduplicates_by_hash() {
+        let mock_http = Arc::new(MockRouterHttpClient::default());
+        let state = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let clock = ManualClock::shared();
+        let ctx = BuildContext::new("mcp-router-cat", state, touched)
+            .with_clock(clock)
+            .with_http_client(Some(mock_http.clone() as Arc<dyn HttpClient>));
+        let cfg = PluginConfig::new(json!({
+            "catalog_endpoint": "/cp/v1/nodes/{node_id}/mcp-catalog",
+            "node_id": "node-42",
+            "catalog_report_interval_secs": 300,
+            "servers": {
+                "github": {
+                    "upstream": "mcp_gh",
+                    "endpoint": "http://mock.local/mcp"
+                }
+            }
+        }));
+        let plugin = McpRouterFactory.build(&cfg, &ctx).unwrap();
+
+        // Wait briefly for initial background catalog report
+        for _ in 0..40 {
+            if !mock_http.catalog_posts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let posts = mock_http.catalog_posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "expected 1 initial catalog report");
+        assert_eq!(posts[0].0, "/cp/v1/nodes/node-42/mcp-catalog");
+        assert!(
+            posts[0].1["catalog_hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        let srv = &posts[0].1["servers"][0];
+        assert_eq!(srv["server"], "github");
+        assert_eq!(srv["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(srv["resources"].as_array().unwrap().len(), 1);
+        assert_eq!(srv["prompts"].as_array().unwrap().len(), 1);
+
+        // Sending tools/list through the router with identical catalog must NOT re-POST
+        let mut rctx = RequestCtx::new(2, "127.0.0.1:1001".parse::<SocketAddr>().unwrap(), None);
+        let mut head = RequestHead {
+            method: Method::POST,
+            uri: Uri::from_static("/mcp"),
+            version: Version::HTTP_11,
+            headers: shunt_plugin_sdk::HeaderMap::new(),
+        };
+        assert!(matches!(
+            plugin.on_request_headers(&mut rctx, &mut head),
+            HookResult::Ready(Flow::Continue)
+        ));
+        let mut body =
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
+        let _ = plugin.on_request_body_buffered(&mut rctx, &mut body);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            mock_http.catalog_posts.lock().unwrap().len(),
+            1,
+            "unchanged catalog hash must not emit duplicate POST"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_endpoint_percent_encodes_node_id_and_preserves_placeholder() {
+        for (node_id, expected_uri) in [
+            (
+                Some("node/special 1"),
+                "/cp/v1/nodes/node%2Fspecial%201/mcp-catalog",
+            ),
+            (
+                Some("a/../../evil"),
+                "/cp/v1/nodes/a%2F..%2F..%2Fevil/mcp-catalog",
+            ),
+            (None, "/cp/v1/nodes/__node_id__/mcp-catalog"),
+            (Some("   "), "/cp/v1/nodes/__node_id__/mcp-catalog"),
+        ] {
+            let mock_http = Arc::new(MockRouterHttpClient::default());
+            let state = Arc::new(StateStore::new());
+            let touched = Arc::new(RwLock::new(HashSet::new()));
+            let clock = ManualClock::shared();
+            let ctx = BuildContext::new("mcp-router-node-id-enc", state, touched)
+                .with_clock(clock)
+                .with_http_client(Some(mock_http.clone() as Arc<dyn HttpClient>));
+            let cfg = PluginConfig::new(json!({
+                "catalog_endpoint": "/cp/v1/nodes/{node_id}/mcp-catalog",
+                "node_id": node_id,
+                "catalog_report_interval_secs": 300,
+                "servers": {
+                    "github": {
+                        "upstream": "mcp_gh",
+                        "endpoint": "http://mock.local/mcp"
+                    }
+                }
+            }));
+            let _plugin = McpRouterFactory.build(&cfg, &ctx).unwrap();
+
+            for _ in 0..40 {
+                if !mock_http.catalog_posts.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let posts = mock_http.catalog_posts.lock().unwrap().clone();
+            assert_eq!(
+                posts.len(),
+                1,
+                "expected initial catalog POST for node_id={node_id:?}"
+            );
+            assert_eq!(posts[0].0, expected_uri);
+        }
+    }
 }

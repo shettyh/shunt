@@ -17,10 +17,10 @@ use tracing::warn;
 
 use crate::cloud_auth::base64_std_decode;
 use crate::types::{
-    AiEndpointKind, AiKeyPolicy, AiRequestMeta, DetectedEndpoint, endpoint_error_response,
+    AiEndpointKind, AiKeyPolicy, AiRequestMeta, AiUsage, DetectedEndpoint, endpoint_error_response,
     resolve_env_secret,
 };
-use crate::usage_tracker::AiMetrics;
+use crate::usage_tracker::{AiMetrics, extract_usage_from_body};
 
 const DEFAULT_TTL_SECS: u64 = 300;
 const DEFAULT_MAX_ENTRIES: usize = 1024;
@@ -309,6 +309,16 @@ struct AiCacheCapturedBody {
     body: Bytes,
 }
 
+/// Token usage counts recovered from a cached AI response (attached only on cache hits so
+/// `ai-usage-tracker` can compute `shunt.ai.saved_cost_usd` without populating `AiUsage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiCachedUsage {
+    pub prompt_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub cache_creation_prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
 /// Wire-encoded cached response entry shared by in-memory, distributed, singleflight, and
 /// semantic cache backends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +327,33 @@ pub struct CachedAiResponse {
     pub provider: String,
     pub served_model: String,
     pub body: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+}
+
+fn attach_cached_usage(ctx: &mut RequestCtx, entry: &CachedAiResponse) {
+    let mut cached = AiCachedUsage {
+        prompt_tokens: entry.prompt_tokens,
+        cached_prompt_tokens: entry.cached_prompt_tokens,
+        cache_creation_prompt_tokens: entry.cache_creation_prompt_tokens,
+        completion_tokens: entry.completion_tokens,
+    };
+    if cached.prompt_tokens.is_none() && cached.completion_tokens.is_none() {
+        let parsed = extract_usage_from_body(&entry.content_type, &entry.body);
+        cached.prompt_tokens = parsed.prompt_tokens;
+        cached.cached_prompt_tokens = parsed.cached_prompt_tokens;
+        cached.cache_creation_prompt_tokens = parsed.cache_creation_prompt_tokens;
+        cached.completion_tokens = parsed.completion_tokens;
+    }
+    if cached.prompt_tokens.is_some() || cached.completion_tokens.is_some() {
+        ctx.insert_ext(cached);
+    }
 }
 
 impl CachedAiResponse {
@@ -962,6 +999,10 @@ impl SemanticCacheBackend for WebhookSemanticBackend {
                     provider,
                     served_model,
                     body: body_bytes,
+                    prompt_tokens: None,
+                    cached_prompt_tokens: None,
+                    cache_creation_prompt_tokens: None,
+                    completion_tokens: None,
                 },
                 similarity,
             }))
@@ -1629,6 +1670,7 @@ impl HttpPlugin for AiCachePlugin {
                     meta.endpoint.as_str(),
                     &meta.requested_model,
                 );
+                attach_cached_usage(ctx, &entry);
                 ctx.insert_ext(AiCacheStatus::Hit {
                     provider: entry.provider.clone(),
                     served_model: entry.served_model.clone(),
@@ -1681,6 +1723,7 @@ impl HttpPlugin for AiCachePlugin {
                                         endpoint.as_str(),
                                         &requested_model,
                                     );
+                                    attach_cached_usage(ctx, &entry);
                                     ctx.insert_ext(AiCacheStatus::Coalesced {
                                         provider: entry.provider.clone(),
                                         served_model: entry.served_model.clone(),
@@ -1733,6 +1776,7 @@ impl HttpPlugin for AiCachePlugin {
                                 endpoint.as_str(),
                                 &requested_model,
                             );
+                            attach_cached_usage(ctx, &entry);
                             ctx.insert_ext(AiCacheStatus::Hit {
                                 provider: entry.provider.clone(),
                                 served_model: entry.served_model.clone(),
@@ -1778,6 +1822,7 @@ impl HttpPlugin for AiCachePlugin {
                 match sem.backend.lookup(query, clock.now()).await {
                     Ok(SemanticLookupResult::Hit(hit)) => {
                         metrics.record_cache("semantic_hit", endpoint.as_str(), &requested_model);
+                        attach_cached_usage(ctx, &hit.response);
                         ctx.insert_ext(AiCacheStatus::SemanticHit {
                             provider: hit.response.provider.clone(),
                             served_model: hit.response.served_model.clone(),
@@ -1832,6 +1877,7 @@ impl HttpPlugin for AiCachePlugin {
                         .await;
                         if let Ok(Some(SingleflightOutcome::Cached(entry))) = wait_res {
                             metrics.record_cache("coalesced", endpoint.as_str(), &requested_model);
+                            attach_cached_usage(ctx, &entry);
                             ctx.insert_ext(AiCacheStatus::Coalesced {
                                 provider: entry.provider.clone(),
                                 served_model: entry.served_model.clone(),
@@ -2011,11 +2057,25 @@ impl HttpPlugin for AiCachePlugin {
             .map(|t| (t.provider.clone(), t.model.clone()))
             .unwrap_or_else(|| (pending.provider.clone(), pending.served_model.clone()));
 
+        let ext_usage = ctx.get_ext::<AiUsage>();
+        let parsed_usage = if ext_usage
+            .is_none_or(|u| u.prompt_tokens.is_none() && u.completion_tokens.is_none())
+        {
+            Some(extract_usage_from_body(&content_type, &body))
+        } else {
+            None
+        };
+        let eff_usage = parsed_usage.as_ref().or(ext_usage);
+
         let entry = CachedAiResponse {
             content_type,
             provider,
             served_model,
             body: body.to_vec(),
+            prompt_tokens: eff_usage.and_then(|u| u.prompt_tokens),
+            cached_prompt_tokens: eff_usage.and_then(|u| u.cached_prompt_tokens),
+            cache_creation_prompt_tokens: eff_usage.and_then(|u| u.cache_creation_prompt_tokens),
+            completion_tokens: eff_usage.and_then(|u| u.completion_tokens),
         };
 
         // Wake singleflight followers immediately with the cached entry before any async I/O.
@@ -2223,6 +2283,10 @@ mod tests {
             provider: "openai".to_owned(),
             served_model: "gpt-4o".to_owned(),
             body: body.to_vec(),
+            prompt_tokens: None,
+            cached_prompt_tokens: None,
+            cache_creation_prompt_tokens: None,
+            completion_tokens: None,
         };
 
         let t0 = Duration::from_secs(10);
@@ -2252,6 +2316,10 @@ mod tests {
             provider: "openai".to_owned(),
             served_model: "gpt-4o".to_owned(),
             body: vec![b'x'; n],
+            prompt_tokens: None,
+            cached_prompt_tokens: None,
+            cache_creation_prompt_tokens: None,
+            completion_tokens: None,
         };
         let t0 = Duration::from_secs(0);
         let ttl = Duration::from_secs(60);
@@ -2283,6 +2351,10 @@ mod tests {
             provider: "openai".to_owned(),
             served_model: "gpt-4o".to_owned(),
             body: br#"{"ok":true}"#.to_vec(),
+            prompt_tokens: None,
+            cached_prompt_tokens: None,
+            cache_creation_prompt_tokens: None,
+            completion_tokens: None,
         };
         table.insert("tenantA|chat".into(), vec![1.0, 0.0], resp, t0, ttl, 16);
 
@@ -2321,5 +2393,70 @@ mod tests {
             follower_rx.changed().await.unwrap();
         };
         assert!(matches!(outcome, SingleflightOutcome::Failed));
+    }
+
+    #[test]
+    fn cache_miss_captures_parsed_usage_even_when_empty_ai_usage_present() {
+        use shunt_plugin_sdk::{ManualClock, StateStore};
+        use std::collections::HashSet;
+        use std::net::SocketAddr;
+
+        let store = Arc::new(StateStore::new());
+        let touched = Arc::new(RwLock::new(HashSet::new()));
+        let clock = ManualClock::shared();
+        let build_ctx = BuildContext::new("route:ai:ai-cache", Arc::clone(&store), touched)
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let factory = AiCacheFactory::new(Arc::new(AiMetrics::new()));
+        let plugin = factory
+            .build(&PluginConfig::new(json!({})), &build_ctx)
+            .unwrap();
+
+        let addr: SocketAddr = "127.0.0.1:42010".parse().unwrap();
+        let mut ctx = RequestCtx::new(1, addr, None);
+        ctx.insert_ext(AiCachePending {
+            cache_key: "k-miss-usage".to_owned(),
+            dist_key: "d-miss-usage".to_owned(),
+            endpoint: AiEndpointKind::ChatCompletions,
+            is_stream: false,
+            requested_model: "gpt-4o".to_owned(),
+            provider: "openai".to_owned(),
+            served_model: "gpt-4o".to_owned(),
+            semantic_partition: None,
+            semantic_prompt: None,
+            semantic_embedding: None,
+        });
+        ctx.insert_ext(AiUsage {
+            provider: Some("openai".to_owned()),
+            ..AiUsage::default()
+        });
+        ctx.insert_ext(AiTranslatedResponseBody(Bytes::from_static(
+            br#"{"id":"x","model":"gpt-4o","usage":{"prompt_tokens":321,"completion_tokens":123}}"#,
+        )));
+
+        let summary = RequestSummary {
+            request_id: 1,
+            route_id: Some("ai_main".to_owned()),
+            upstream: Some("openai".to_owned()),
+            endpoint: None,
+            status: Some(StatusCode::OK),
+            attempts: 1,
+            request_bytes: 50,
+            response_bytes: 100,
+            ttfb: Some(Duration::from_millis(2)),
+            total_duration: Duration::from_millis(5),
+            error: None,
+            aborted_mid_stream: false,
+            hook_timings: Vec::new(),
+        };
+        plugin.on_complete(&ctx, &summary);
+
+        let tables = store.collect_by_type::<AiCacheTable>();
+        assert_eq!(tables.len(), 1);
+        let stored = tables[0]
+            .2
+            .get("k-miss-usage", clock.now())
+            .expect("cached entry should be stored on miss");
+        assert_eq!(stored.prompt_tokens, Some(321));
+        assert_eq!(stored.completion_tokens, Some(123));
     }
 }

@@ -85,6 +85,8 @@ pub struct AuditRecord {
     pub route_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -446,10 +448,24 @@ impl PluginFactory for AiAuditFactory {
                         message: format!("webhook.url `{resolved_url}` is invalid: {e}"),
                     })?;
                 let scheme = uri.scheme_str().unwrap_or("");
-                if (scheme != "http" && scheme != "https") || uri.authority().is_none() {
+                let valid_http =
+                    (scheme == "http" || scheme == "https") && uri.authority().is_some();
+                let has_dot_dot = uri.path().split('/').any(|seg| {
+                    seg == ".."
+                        || seg.eq_ignore_ascii_case("%2e%2e")
+                        || seg.eq_ignore_ascii_case(".%2e")
+                        || seg.eq_ignore_ascii_case("%2e.")
+                });
+                let valid_relative = uri.scheme().is_none()
+                    && uri.authority().is_none()
+                    && (uri.path().starts_with("/ingest/v1/") || uri.path().starts_with("/cp/v1/"))
+                    && !has_dot_dot;
+                if !valid_http && !valid_relative {
                     return Err(PluginBuildError::BuildFailed {
                         plugin: self.name().to_owned(),
-                        message: format!("webhook.url `{resolved_url}` must be http(s)://"),
+                        message: format!(
+                            "webhook.url `{resolved_url}` must be http(s):// or a relative /ingest/v1/... or /cp/v1/... path"
+                        ),
                     });
                 }
                 let mut headers = Vec::with_capacity(w.headers.len());
@@ -1021,6 +1037,7 @@ impl HttpPlugin for AiAuditPlugin {
             trace_id,
             route_id: summary.route_id.clone(),
             key_id: policy.map(|p| p.key_id.clone()),
+            org: policy.and_then(|p| p.org.clone()),
             team: policy.and_then(|p| p.team.clone()),
             endpoint: endpoint.map(|e| e.as_str().to_owned()),
             provider,
@@ -1154,5 +1171,142 @@ mod tests {
             (400..=600).contains(&hits),
             "expected ~500 hits, got {hits}"
         );
+    }
+
+    #[tokio::test]
+    async fn ai_audit_accepts_relative_ingest_paths_and_emits_org() {
+        use shunt_plugin_sdk::{BoxFuture, HttpClientError, HttpResponse, StateStore, StatusCode};
+
+        #[derive(Debug, Default)]
+        struct CaptureClient {
+            reqs: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+        impl HttpClient for CaptureClient {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> BoxFuture<'a, Result<HttpResponse, HttpClientError>> {
+                Box::pin(async move {
+                    let uri = request.uri.to_string();
+                    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                    self.reqs.lock().expect("lock").push((uri, body));
+                    Ok(HttpResponse {
+                        status: StatusCode::ACCEPTED,
+                        headers: shunt_plugin_sdk::HeaderMap::new(),
+                        body: Bytes::from_static(br#"{"ok":true}"#),
+                    })
+                })
+            }
+        }
+
+        let store = Arc::new(StateStore::new());
+        let touched = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
+        let client = Arc::new(CaptureClient::default());
+        let build_ctx = BuildContext::new("route:ai:ai-audit", Arc::clone(&store), touched)
+            .with_http_client(Some(Arc::clone(&client) as Arc<dyn HttpClient>));
+        let factory = AiAuditFactory::new(Arc::new(AiMetrics::new()));
+
+        // Reject invalid relative path, path-traversal segments, and non-http scheme
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "webhook": { "url": "/other/audit" } })),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(
+                        json!({ "webhook": { "url": "/ingest/v1/../api/v1/secrets" } })
+                    ),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(
+                        json!({ "webhook": { "url": "/cp/v1/%2e%2e/api/v1/secrets" } })
+                    ),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "webhook": { "url": "ftp://example.com/audit" } })),
+                    &build_ctx,
+                )
+                .is_err()
+        );
+        // Accept /cp/v1/audit as well
+        assert!(
+            factory
+                .build(
+                    &PluginConfig::new(json!({ "webhook": { "url": "/cp/v1/audit" } })),
+                    &build_ctx,
+                )
+                .is_ok()
+        );
+
+        let plugin = factory
+            .build(
+                &PluginConfig::new(json!({
+                    "webhook": {
+                        "url": "/ingest/v1/audit",
+                        "batch_size": 1,
+                        "flush_interval_ms": 25
+                    }
+                })),
+                &build_ctx,
+            )
+            .unwrap();
+
+        let addr: std::net::SocketAddr = "127.0.0.1:42000".parse().unwrap();
+        let mut ctx = RequestCtx::new(9, addr, None);
+        ctx.insert_ext(AiKeyPolicy {
+            key_id: "vk_1".to_owned(),
+            org: Some("acme".to_owned()),
+            team: Some("platform".to_owned()),
+            allowed_models: Vec::new(),
+            allowed_providers: Vec::new(),
+            provider_overrides: std::collections::HashMap::new(),
+            rpm: None,
+            tpm: None,
+            max_parallel_requests: None,
+            budget_usd: None,
+            budget_soft_limit_usd: None,
+            budget_window: None,
+            model_limits: std::collections::HashMap::new(),
+            metadata: BTreeMap::new(),
+        });
+        let summary = RequestSummary {
+            request_id: 9,
+            route_id: Some("ai_main".to_owned()),
+            upstream: Some("openai".to_owned()),
+            endpoint: None,
+            status: Some(StatusCode::OK),
+            attempts: 1,
+            request_bytes: 100,
+            response_bytes: 200,
+            ttfb: Some(Duration::from_millis(5)),
+            total_duration: Duration::from_millis(10),
+            error: None,
+            aborted_mid_stream: false,
+            hook_timings: Vec::new(),
+        };
+        plugin.on_complete(&ctx, &summary);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let reqs = client.reqs.lock().expect("lock").clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].0, "/ingest/v1/audit");
+        assert_eq!(reqs[0].1["org"], "acme");
+        assert_eq!(reqs[0].1["team"], "platform");
+        assert_eq!(reqs[0].1["key_id"], "vk_1");
     }
 }

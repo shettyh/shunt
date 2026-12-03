@@ -490,7 +490,7 @@ async fn run_case(
     // 3. Bind real GatewayServer + AdminServer on ephemeral 127.0.0.1:0 ports
     let gw_handle = match GatewayServer::new(bundle.snapshot)
         .with_drain_timeout(Duration::from_secs(2))
-        .with_trace_enabled(ui_enabled)
+        .with_trace_enabled(ui_enabled || runtime_registry.has_active_telemetry())
         .bind("127.0.0.1:0".parse().unwrap())
         .await
     {
@@ -506,12 +506,15 @@ async fn run_case(
         }
     };
 
-    let controller = Arc::new(ReloadController::new(
-        provider.clone(),
-        Arc::clone(&compiler),
-        gw_handle.reloader(),
-        bundle.inspect,
-    ));
+    let controller = Arc::new(
+        ReloadController::new(
+            provider.clone(),
+            Arc::clone(&compiler),
+            gw_handle.reloader(),
+            bundle.inspect,
+        )
+        .with_pinned_trace_enabled(ui_enabled),
+    );
 
     let m_clone = Arc::clone(&metrics);
     let ai_m_clone = Arc::clone(&ai_metrics);

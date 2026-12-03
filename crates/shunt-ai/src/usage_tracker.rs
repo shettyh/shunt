@@ -12,10 +12,10 @@ use shunt_plugin_sdk::{
 };
 use tracing::info;
 
-use crate::cache::AiCacheStatus;
+use crate::cache::{AiCacheStatus, AiCachedUsage};
 use crate::generation::{AiGenerationRecord, AiGenerationStore, AiRecordedCost};
 use crate::multimodal::extract_query_param;
-use crate::pricing::{PricingCatalog, nano_usd_to_usd};
+use crate::pricing::{PricingCatalog, SyncedPricingCatalog, nano_usd_to_usd};
 use crate::sse::SseParser;
 use crate::types::{
     AiEndpointKind, AiFailoverHistory, AiKeyPolicy, AiRequestMeta, AiUsage, AiUsageReport,
@@ -732,6 +732,8 @@ struct AiUsageTrackerConfig {
     serve_generation_endpoint: bool,
     /// Attach `x-shunt-generation-id: gen-<request_id>` on upstream AI responses (default: true).
     emit_generation_id_header: bool,
+    /// Optional Channel 2 `SyncedTable` namespace (e.g., `"ai.pricing"`) for fallback cost lookups.
+    pricing_sync_namespace: Option<String>,
 }
 
 impl Default for AiUsageTrackerConfig {
@@ -742,6 +744,7 @@ impl Default for AiUsageTrackerConfig {
             generation_store_capacity: DEFAULT_GENERATION_STORE_CAPACITY,
             serve_generation_endpoint: true,
             emit_generation_id_header: true,
+            pricing_sync_namespace: None,
         }
     }
 }
@@ -791,8 +794,18 @@ impl PluginFactory for AiUsageTrackerFactory {
         } else {
             None
         };
-        let pricing_catalog = PricingCatalog::new(std::collections::HashMap::new(), true, None)
+        let pricing_sync_namespace = cfg
+            .pricing_sync_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let base_catalog = PricingCatalog::new(std::collections::HashMap::new(), true, None)
             .expect("built-in pricing catalog is valid");
+        let pricing_table = pricing_sync_namespace
+            .as_deref()
+            .and_then(|ns| ctx.synced_table(ns));
+        let pricing_catalog = SyncedPricingCatalog::new(base_catalog, pricing_table.as_deref());
 
         Ok(Arc::new(AiUsageTrackerPlugin {
             metrics: Arc::clone(&self.metrics),
@@ -822,7 +835,7 @@ pub struct AiUsageTrackerPlugin {
     serve_generation_endpoint: bool,
     emit_generation_id_header: bool,
     clock: Arc<dyn Clock>,
-    pricing_catalog: PricingCatalog,
+    pricing_catalog: SyncedPricingCatalog,
 }
 
 impl HttpPlugin for AiUsageTrackerPlugin {
@@ -1046,8 +1059,25 @@ impl HttpPlugin for AiUsageTrackerPlugin {
                 ctx.annotate_str("shunt.ai.cache_status", cs.as_str());
                 if let Some(policy) = ctx.get_ext::<AiKeyPolicy>() {
                     ctx.annotate_str("shunt.ai.key_id", policy.key_id.as_str());
+                    if let Some(org) = &policy.org {
+                        ctx.annotate_str("shunt.ai.org", org.as_str());
+                    }
                     if let Some(team) = &policy.team {
                         ctx.annotate_str("shunt.ai.team", team.as_str());
+                    }
+                }
+                if let Some(cached_usage) = ctx.get_ext::<AiCachedUsage>()
+                    && let Some(pricing) =
+                        self.pricing_catalog.lookup(served_model, requested_model)
+                {
+                    let saved_nano = pricing.cost_nano_usd_detailed(
+                        cached_usage.prompt_tokens.unwrap_or(0),
+                        cached_usage.cached_prompt_tokens.unwrap_or(0),
+                        cached_usage.cache_creation_prompt_tokens.unwrap_or(0),
+                        cached_usage.completion_tokens.unwrap_or(0),
+                    );
+                    if saved_nano > 0 {
+                        ctx.annotate_float("shunt.ai.saved_cost_usd", nano_usd_to_usd(saved_nano));
                     }
                 }
             }
@@ -1117,6 +1147,7 @@ impl HttpPlugin for AiUsageTrackerPlugin {
         let total_tokens = usage.and_then(AiUsage::effective_total_tokens);
         let key_policy = ctx.get_ext::<AiKeyPolicy>();
         let key_id = key_policy.map(|p| p.key_id.clone());
+        let org = key_policy.and_then(|p| p.org.clone());
         let team = key_policy.and_then(|p| p.team.clone());
 
         // True TTFT for streams (first non-empty content/tool token chunk); falls back to TTFB.
@@ -1129,6 +1160,7 @@ impl HttpPlugin for AiUsageTrackerPlugin {
             request_id: summary.request_id,
             route_id: summary.route_id.clone(),
             key_id,
+            org,
             team,
             provider,
             upstream: summary.upstream.clone(),
@@ -1259,6 +1291,9 @@ impl HttpPlugin for AiUsageTrackerPlugin {
             if let Some(k) = &report.key_id {
                 ctx.annotate_str("shunt.ai.key_id", k.as_str());
             }
+            if let Some(o) = &report.org {
+                ctx.annotate_str("shunt.ai.org", o.as_str());
+            }
             if let Some(t) = &report.team {
                 ctx.annotate_str("shunt.ai.team", t.as_str());
             }
@@ -1314,6 +1349,25 @@ const fn genai_operation_name(endpoint: AiEndpointKind) -> &'static str {
         | AiEndpointKind::ModelRetrieve
         | AiEndpointKind::AnthropicCountTokens => "chat",
     }
+}
+
+pub(crate) fn extract_usage_from_body(content_type: &str, body: &[u8]) -> AiUsage {
+    let mut usage = AiUsage::default();
+    if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        let mut parser = SseParser::new();
+        for ev in parser.push(body) {
+            inspect_sse_event_data(&ev.data, &mut usage);
+        }
+        for ev in parser.finish() {
+            inspect_sse_event_data(&ev.data, &mut usage);
+        }
+    } else if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        extract_usage_from_json(&val, &mut usage);
+    }
+    usage
 }
 
 fn inspect_sse_event_data(data: &str, usage: &mut AiUsage) {

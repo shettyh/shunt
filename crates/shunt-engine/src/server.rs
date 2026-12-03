@@ -276,6 +276,7 @@ pub struct ServerReloader {
     tls_resolver: Option<Arc<DynamicCertResolver>>,
     tls_acceptor: Option<Arc<ArcSwap<TlsAcceptor>>>,
     tls_alpn: Vec<Vec<u8>>,
+    trace_enabled: Arc<AtomicBool>,
     probes: Arc<ProbeSupervisor>,
 }
 
@@ -287,6 +288,16 @@ impl ServerReloader {
 
     pub fn current_snapshot(&self) -> Arc<GatewaySnapshot> {
         self.snapshot.load_full()
+    }
+
+    /// Enables or disables per-hook microsecond timing capture on subsequent requests.
+    pub fn set_trace_enabled(&self, enabled: bool) {
+        self.trace_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether per-hook microsecond timing capture is currently enabled.
+    pub fn is_trace_enabled(&self) -> bool {
+        self.trace_enabled.load(Ordering::Relaxed)
     }
 
     pub fn reload_tls(&self, next: CertStore) {
@@ -338,6 +349,7 @@ impl ServerHandle {
             tls_resolver: self.tls_resolver.clone(),
             tls_acceptor: self.tls_acceptor.clone(),
             tls_alpn: self.tls_alpn.clone(),
+            trace_enabled: Arc::clone(&self.trace_enabled),
             probes: Arc::clone(&self.probes),
         }
     }

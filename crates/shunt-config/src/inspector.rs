@@ -369,6 +369,9 @@ impl HttpPlugin for InspectorCapturePlugin {
             .or_else(|| ctx.tls_sni.clone());
 
         let annotations = TraceAnnotations::new();
+        if let Some(sid) = extract_inspector_session_id(&req.headers) {
+            annotations.set_str("shunt.session_id", &sid);
+        }
         let guard = InspectorCaptureGuard {
             state: Arc::new(CaptureState {
                 buffer: Arc::clone(&self.buffer),
@@ -462,6 +465,31 @@ impl HttpPlugin for InspectorCapturePlugin {
 
 fn duration_to_us(d: Duration) -> u64 {
     d.as_micros().min(u64::MAX as u128) as u64
+}
+
+fn extract_inspector_session_id(headers: &http::HeaderMap) -> Option<String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        let mut end = trimmed.len().min(256);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let bounded = &trimmed[..end];
+        (!bounded.is_empty()).then(|| bounded.to_owned())
+    };
+    headers
+        .get("x-shunt-session-id")
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .and_then(normalize)
+        .or_else(|| {
+            headers
+                .get("mcp-session-id")
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                .and_then(normalize)
+        })
 }
 
 fn current_unix_ms() -> u64 {
