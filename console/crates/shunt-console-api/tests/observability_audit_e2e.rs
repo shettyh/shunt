@@ -20,7 +20,7 @@ use shunt_console_core::{ConsoleStore, ConsoleStoreConfig, TelemetryStore, Trace
 use shunt_engine::{CoreHttpClient, GatewayServer, RuntimeRegistry};
 use shunt_plugin_sdk::{HttpClient, HttpRequest, PluginRegistry, SyncedTableRegistry};
 use shunt_plugins::{PrometheusMetrics, register_builtin_plugins};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 
@@ -236,7 +236,11 @@ async fn spawn_mock_mcp() -> (String, tokio::task::JoinHandle<()>) {
     (format!("http://{addr}"), handle)
 }
 
-async fn open_sse_stream(base_url: &str, path_and_query: &str, bearer: &str) -> TcpStream {
+async fn open_sse_stream(
+    base_url: &str,
+    path_and_query: &str,
+    bearer: &str,
+) -> BufReader<TcpStream> {
     open_sse_stream_with_last_event_id(base_url, path_and_query, bearer, None).await
 }
 
@@ -245,7 +249,7 @@ async fn open_sse_stream_with_last_event_id(
     path_and_query: &str,
     bearer: &str,
     last_event_id: Option<&str>,
-) -> TcpStream {
+) -> BufReader<TcpStream> {
     let authority = base_url
         .strip_prefix("http://")
         .or_else(|| base_url.strip_prefix("https://"))
@@ -259,23 +263,31 @@ async fn open_sse_stream_with_last_event_id(
     );
     stream.write_all(req.as_bytes()).await.unwrap();
 
-    // Read HTTP status line & headers before returning stream
-    let mut hdr_buf = Vec::new();
-    let mut tmp = [0u8; 1024];
+    // Read HTTP status line & headers via BufReader so any SSE body bytes
+    // coalesced into the same TCP segment are preserved for subsequent reads.
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut status_line))
+        .await
+        .expect("SSE header read timeout")
+        .unwrap();
+    assert!(n > 0, "SSE stream closed before status line");
+    assert!(
+        status_line.starts_with("HTTP/1.1 200"),
+        "SSE status: {status_line}"
+    );
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
             .await
             .expect("SSE header read timeout")
             .unwrap();
         assert!(n > 0, "SSE stream closed before headers");
-        hdr_buf.extend_from_slice(&tmp[..n]);
-        if hdr_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            let hdr_str = String::from_utf8_lossy(&hdr_buf);
-            assert!(hdr_str.starts_with("HTTP/1.1 200"), "SSE status: {hdr_str}");
+        if line == "\r\n" || line == "\n" {
             break;
         }
     }
-    stream
+    reader
 }
 
 async fn enroll_node_token(
